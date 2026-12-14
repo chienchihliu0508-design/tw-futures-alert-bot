@@ -1,0 +1,337 @@
+import { runSSFScan } from "../src/scan-ssf.mjs"
+import { runMXFScan } from "../src/scan-mxf.mjs"
+
+const SSF_URL = "https://tw-ssf-scanner.netlify.app"
+const MXF_URL = "https://tw-mxf-scanner.netlify.app"
+
+function hexToBytes(hex) {
+  const clean = String(hex || "").trim()
+  if (clean.length % 2 !== 0) return new Uint8Array(0)
+  const out = new Uint8Array(clean.length / 2)
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16)
+  }
+  return out
+}
+
+export async function verifyDiscordSignature(rawBody, signatureHex, timestamp, publicKeyHex) {
+  if (!signatureHex || !timestamp || !publicKeyHex) return false
+  try {
+    const keyBytes = hexToBytes(publicKeyHex)
+    const sigBytes = hexToBytes(signatureHex)
+    const msgBytes = new TextEncoder().encode(timestamp + rawBody)
+    const key = await crypto.subtle.importKey(
+      "raw",
+      keyBytes,
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    )
+    return await crypto.subtle.verify("Ed25519", key, sigBytes, msgBytes)
+  } catch {
+    return false
+  }
+}
+
+function fmt(v) {
+  return v == null || !Number.isFinite(v) ? "—" : String(v)
+}
+
+function fmtSignPct(v) {
+  return v == null || !Number.isFinite(v) ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`
+}
+
+function verdictMetaSSF(verdict) {
+  if (verdict === "LONG_SIGNAL") return { badge: "🟢 做多起爆 (LONG 5/5)", color: 0x0f7b4b }
+  if (verdict === "SHORT_SIGNAL") return { badge: "🔴 做空起爆 (SHORT 5/5)", color: 0xc0262d }
+  if (verdict === "COMPRESSED_WATCH") return { badge: "🟡 波動壓縮蓄勢中 (WATCH)", color: 0xb45309 }
+  return { badge: "⚪ 空手觀望 (PASS)", color: 0x475569 }
+}
+
+export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
+  const token = String(rawTicker || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, "")
+
+  if (!token || token.length < 2 || token.length > 6) {
+    return {
+      embeds: [
+        {
+          title: "⚠️ 請輸入有效的個股期貨或股票代號",
+          description: "範例：`/ssf 2345`（智邦期）、`/ssf 2330`（台積電期）、`/ssf 3037`（欣興期）、`/ssf OPF`",
+          color: 0xb45309,
+        },
+      ],
+    }
+  }
+
+  // Run ultra-fast single-ticker scan (only 1 FinMind call instead of 15+)
+  const scanData = await runSSFScan({
+    mode: "custom_only",
+    presetKey,
+    rawCustom: token,
+  })
+
+  const resolvedCid = scanData.resolvedCustomCids?.[0]
+  const item =
+    (resolvedCid && scanData.items.find((i) => i.cid === resolvedCid)) ||
+    scanData.items.find((i) => i.cid === token || i.stockId === token)
+
+  if (!item) {
+    return {
+      embeds: [
+        {
+          title: `❌ 找不到「${token}」對應的上市個股／ETF 期貨`,
+          description: [
+            `目前臺灣期貨交易所共有 **${scanData.counts?.totalListedTaifex ?? 294}** 檔個股／ETF 期貨。`,
+            `• 請確認該股票有掛牌個股期貨，並輸入 4 碼股號（如 \`2345\`）或 3 碼標準期貨代碼（如 \`OPF\`）。`,
+            `• 若為小型高價股期（如小台積電 \`QFF\`），請直接查標準代碼 \`2330\` 或 \`CDF\` 並以 100 股換算口數。`,
+          ].join("\n"),
+          url: SSF_URL,
+          color: 0xc0262d,
+        },
+      ],
+    }
+  }
+
+  const meta = verdictMetaSSF(item.verdict)
+  const tp = item.tradePlan || {}
+  const ind = item.indicators || {}
+  const isBull = (item.lastPrice ?? 0) >= (ind.ema50 ?? 0)
+  const dirText = tp.direction === "short" ? "偏空 (Close < EMA50)" : "偏多 (Close ≥ EMA50)"
+
+  const gatesText = (item.gates || [])
+    .map((g) => `${g.passed ? "✅" : "❌"} **${g.title}**：${g.actual}`)
+    .join("\n")
+
+  const entryAction =
+    item.verdict === "LONG_SIGNAL"
+      ? `✅ 已觸發做多起爆！參考進場 **${fmt(tp.entryPrice)}**`
+      : item.verdict === "SHORT_SIGNAL"
+        ? `✅ 已觸發做空起爆！參考進場 **${fmt(tp.entryPrice)}**`
+        : item.verdict === "COMPRESSED_WATCH"
+          ? isBull
+            ? `👀 蓄勢等待：**收盤站上箱頂 \`${fmt(ind.hh6)}\`** 且量能 ≥ 均量即可做多`
+            : `👀 蓄勢等待：**收盤跌破箱底 \`${fmt(ind.ll6)}\`** 且量能 ≥ 均量即可做空`
+          : `⏸️ 目前非起爆點，建議空手觀望（若想掛警示：偏${isBull ? "多看破箱頂" : "空看跌箱底"} \`${fmt(isBull ? ind.hh6 : ind.ll6)}\`）`
+
+  const exitLines = [
+    `• **初始 1R 停損 (1.2×ATR)**：\`${fmt(tp.stopPrice)}\`（距現價 ${fmt(tp.stopDist)} 元 / ${fmt(tp.stopPct)}%）`,
+    `• **階段一 (+1.5R 移至保本)**：觸發價 \`${fmt(tp.beTriggerPrice)}\` → 移保本 \`${fmt(tp.beStopPrice)}\``,
+    `• **階段二 (移動停利防守)**：2×ATR 吊燈 \`${fmt(tp.chandelierPrice)}\` ／ EMA13 \`${fmt(tp.ema13Exit)}\``,
+    `• **階段三 (+3.0R 目標鎖利)**：目標價 \`${fmt(tp.target3RPrice)}\` ／ 前2日鎖利 \`${fmt(tp.lock3RPrice)}\``,
+  ].join("\n")
+
+  const liqNote = item.liquidityWarn
+    ? `⚠️ 流動性警示：委買賣價差 \`${item.spreadPct ?? "—"}%\`、20日均量 \`${(item.avgVol20 ?? 0).toLocaleString()}\` 口（請改用限價單防滑價）`
+    : `流動性正常：委買賣價差 \`${item.spreadPct ?? "—"}%\`、20日均量 \`${(item.avgVol20 ?? 0).toLocaleString()}\` 口`
+
+  return {
+    embeds: [
+      {
+        title: `${meta.badge}｜${item.name} (${item.cid}${item.stockId ? ` / ${item.stockId}` : ""})`,
+        description: `${entryAction}\n${item.miniHint ? `💡 ${item.miniHint}` : ""}`.trim(),
+        url: SSF_URL,
+        color: meta.color,
+        fields: [
+          {
+            name: "最新報價／現貨價差",
+            value: `**${fmt(item.lastPrice)}** (${fmtSignPct(item.diffRate)})\n現貨 ${fmt(item.spotPrice)}｜基差 ${fmt(item.basis)}`,
+            inline: true,
+          },
+          {
+            name: "趨勢方向／量能",
+            value: `${dirText}\n當日 ${(item.volume ?? 0).toLocaleString()} 口 (${fmt(ind.volRatio)}×均量)`,
+            inline: true,
+          },
+          {
+            name: "6 日箱體／波動狀態",
+            value: `箱底 \`${fmt(ind.ll6)}\` ～ 箱頂 \`${fmt(ind.hh6)}\`\n壓縮 ${fmt(ind.compRatio)}×ATR｜ATR ${fmt(ind.atr14)}`,
+            inline: true,
+          },
+          {
+            name: `5 道閘門明細 (${item.passedCount}/${item.totalGates})`,
+            value: gatesText || "—",
+            inline: false,
+          },
+          {
+            name: "建議進出場與移動停利參考價位",
+            value: exitLines,
+            inline: false,
+          },
+          {
+            name: "流動性與滑價評估",
+            value: liqNote,
+            inline: false,
+          },
+        ],
+        footer: { text: `${scanData.preset?.name || "V4"} · ${scanData.scannedAt}` },
+      },
+    ],
+  }
+}
+
+export async function buildMXFQueryResponse(market = "mxf", presetKey = "v4") {
+  const mkt = ["mxf", "tmf", "txf"].includes(String(market).toLowerCase())
+    ? String(market).toLowerCase()
+    : "mxf"
+  const data = await runMXFScan({ market: mkt, presetKey })
+  const scan = data.scan || {}
+  const tp = scan.tradePlan || {}
+  const ind = scan.latestIndicators || {}
+  const brief = data.dailyBrief || {}
+
+  const color =
+    scan.verdict === "LONG_SIGNAL"
+      ? 0x0f7b4b
+      : scan.verdict === "SHORT_SIGNAL"
+        ? 0xc0262d
+        : scan.verdict === "COMPRESSED_WATCH"
+          ? 0xb45309
+          : 0x475569
+
+  const gatesText = (scan.gates || [])
+    .map((g) => `${g.passed ? "✅" : "❌"} **${g.title}**：${g.actual}`)
+    .join("\n")
+
+  const exitLines = [
+    `• **參考進場 → 初始 1R 停損**：\`${fmt(tp.entryPrice)}\` → **\`${fmt(tp.stopPrice)}\`**（距離 ${fmt(tp.stopDist)} 點）`,
+    `• **階段一 (+1.5R 保本)**：觸發 \`${fmt(tp.beTriggerPrice)}\` → 移保本 \`${fmt(tp.beStopPrice)}\``,
+    `• **階段二 (移動停利)**：2×ATR 吊燈 \`${fmt(tp.chandelierPrice)}\` ／ EMA13 \`${fmt(tp.ema13Exit)}\``,
+    `• **階段三 (+3.0R 目標)**：目標 \`${fmt(tp.target3RPrice)}\` ／ 前2K鎖利 \`${fmt(tp.lock3RPrice)}\``,
+  ].join("\n")
+
+  return {
+    embeds: [
+      {
+        title: `${scan.verdictTitle || "空手觀望"}｜${data.market?.displayName || mkt.toUpperCase()}`,
+        description: brief.summaryNote || scan.verdictDetail || "",
+        url: MXF_URL,
+        color,
+        fields: [
+          {
+            name: "即時報價／趨勢",
+            value: `**${fmt(data.liveQuote?.lastPrice)}**\n${brief.trendBias || "—"}`,
+            inline: true,
+          },
+          {
+            name: "6K 壓縮箱體",
+            value: `箱底 \`${fmt(ind.ll6)}\` ～ 箱頂 \`${fmt(ind.hh6)}\`\n壓縮 ${fmt(ind.compRatio)}×ATR`,
+            inline: true,
+          },
+          {
+            name: "波動環境",
+            value: `${brief.volRegime || "—"}\nATR ${fmt(ind.atr14)} / MA40 ${fmt(ind.atrSma40)}`,
+            inline: true,
+          },
+          {
+            name: `6 道閘門明細 (${scan.passedCount ?? 0}/${scan.totalGates ?? 6})`,
+            value: gatesText || "—",
+            inline: false,
+          },
+          {
+            name: "建議進出場與 TTP 移動停利參考點位",
+            value: exitLines,
+            inline: false,
+          },
+        ],
+        footer: { text: `${data.preset?.name || "V4"} · ${data.scannedAt}` },
+      },
+    ],
+  }
+}
+
+async function patchDiscordFollowup(appId, interactionToken, payload) {
+  const url = `https://discord.com/api/v10/webhooks/${appId}/${interactionToken}/messages/@original`
+  const res = await fetch(url, {
+    method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok) {
+    const txt = await res.text().catch(() => "")
+    console.error("Discord followup PATCH failed:", res.status, txt.slice(0, 200))
+  }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    if (request.method === "GET") {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          service: "tw-futures-discord-bot",
+          commands: ["/ssf <code>", "/mxf [mxf|tmf|txf]"],
+        }),
+        { headers: { "content-type": "application/json; charset=utf-8" } }
+      )
+    }
+
+    if (request.method !== "POST") {
+      return new Response("Method Not Allowed", { status: 405 })
+    }
+
+    const rawBody = await request.text()
+    const sig = request.headers.get("X-Signature-Ed25519") || ""
+    const ts = request.headers.get("X-Signature-Timestamp") || ""
+    const ok = await verifyDiscordSignature(rawBody, sig, ts, env.DISCORD_PUBLIC_KEY)
+    if (!ok) {
+      return new Response("Invalid request signature", { status: 401 })
+    }
+
+    const interaction = JSON.parse(rawBody)
+
+    // Type 1: Discord PING verification handshake
+    if (interaction.type === 1) {
+      return new Response(JSON.stringify({ type: 1 }), {
+        headers: { "content-type": "application/json" },
+      })
+    }
+
+    // Type 2: Application Slash Command (/ssf, /mxf)
+    if (interaction.type === 2) {
+      const cmdName = interaction.data?.name
+      const opts = Object.fromEntries(
+        (interaction.data?.options || []).map((o) => [o.name, o.value])
+      )
+      const appId = interaction.application_id || env.DISCORD_APPLICATION_ID
+      const token = interaction.token
+
+      ctx.waitUntil(
+        (async () => {
+          try {
+            let reply
+            if (cmdName === "ssf") {
+              reply = await buildSSFQueryResponse(opts.code, opts.preset || "v4_freq")
+            } else if (cmdName === "mxf") {
+              reply = await buildMXFQueryResponse(opts.market || "mxf", opts.preset || "v4")
+            } else {
+              reply = { content: `不支援的指令：/${cmdName}` }
+            }
+            await patchDiscordFollowup(appId, token, reply)
+          } catch (err) {
+            await patchDiscordFollowup(appId, token, {
+              embeds: [
+                {
+                  title: "⚠️ 查詢即時行情失敗",
+                  description: String(err?.message || "期交所或 FinMind 暫時無回應，請稍後再試。"),
+                  color: 0xc0262d,
+                },
+              ],
+            })
+          }
+        })()
+      )
+
+      // Type 5: Deferred channel message with source ("Thinking...") to beat Discord's 3-second deadline
+      return new Response(JSON.stringify({ type: 5 }), {
+        headers: { "content-type": "application/json" },
+      })
+    }
+
+    return new Response(JSON.stringify({ type: 4, data: { content: "未知的互動類型" } }), {
+      headers: { "content-type": "application/json" },
+    })
+  },
+}

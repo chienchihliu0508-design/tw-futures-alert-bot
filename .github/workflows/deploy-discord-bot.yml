@@ -1,0 +1,58 @@
+name: Deploy Discord Slash Bot (/ssf + /mxf)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy-worker-and-commands:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate required secrets
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          DISCORD_APP_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
+          DISCORD_PUB_KEY: ${{ secrets.DISCORD_PUBLIC_KEY }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+        run: |
+          missing=""
+          [ -z "$CF_TOKEN" ] && missing="$missing CLOUDFLARE_API_TOKEN"
+          [ -z "$DISCORD_APP_ID" ] && missing="$missing DISCORD_APPLICATION_ID"
+          [ -z "$DISCORD_PUB_KEY" ] && missing="$missing DISCORD_PUBLIC_KEY"
+          [ -z "$DISCORD_BOT_TOKEN" ] && missing="$missing DISCORD_BOT_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "❌ 缺少以下 GitHub Secrets:$missing"
+            echo "請先至 Settings → Secrets and variables → Actions 補齊後再重新執行。"
+            exit 1
+          fi
+
+      - name: Deploy Cloudflare Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx -y wrangler@latest deploy --config discord-bot/wrangler.toml
+
+      - name: Sync Discord secrets to Cloudflare Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DISCORD_PUBLIC_KEY: ${{ secrets.DISCORD_PUBLIC_KEY }}
+          DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
+        run: |
+          printf '%s' "$DISCORD_PUBLIC_KEY" | npx -y wrangler@latest secret put DISCORD_PUBLIC_KEY --config discord-bot/wrangler.toml
+          printf '%s' "$DISCORD_APPLICATION_ID" | npx -y wrangler@latest secret put DISCORD_APPLICATION_ID --config discord-bot/wrangler.toml
+
+      - name: Register /ssf and /mxf Slash Commands in Discord
+        env:
+          DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+        run: node discord-bot/register-commands.mjs

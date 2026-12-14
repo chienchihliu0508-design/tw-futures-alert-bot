@@ -482,7 +482,8 @@ function analyzeSSF(def, bars, liveQ, spotQ, preset) {
 async function runSSFScan(opts) {
   const presetKey = (opts.presetKey || "v4_freq").toLowerCase();
   const preset = PRESETS[presetKey] ?? PRESETS.v4_freq;
-  const mode = (opts.mode || "dynamic").toLowerCase() === "core" ? "core" : "dynamic";
+  const rawMode = (opts.mode || "dynamic").toLowerCase();
+  const mode = rawMode === "custom_only" ? "custom_only" : rawMode === "core" ? "core" : "dynamic";
   const rawCustom = opts.rawCustom || "";
   const clock = taipeiNow();
   const { spotByCid, frontByCid, cidsByStockId, directory } = await fetchTaifexLiveSSFMap();
@@ -511,7 +512,7 @@ async function runSSFScan(opts) {
         if (!targetMap.has(c.cid)) targetMap.set(c.cid, { ...c });
       }
     }
-  } else {
+  } else if (mode === "core") {
     for (const c of CORE_UNIVERSE) {
       targetMap.set(c.cid, { ...c });
     }
