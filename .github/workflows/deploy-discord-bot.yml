@@ -37,17 +37,28 @@ jobs:
       - name: Deploy Cloudflare Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RAW_CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
+          if [[ "$RAW_CF_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
+            export CLOUDFLARE_ACCOUNT_ID="$RAW_CF_ACCOUNT_ID"
+          else
+            unset CLOUDFLARE_ACCOUNT_ID
+            echo "ℹ️ 自動從 CLOUDFLARE_API_TOKEN 偵測 Cloudflare Account ID..."
+          fi
           npx -y wrangler@latest deploy --config discord-bot/wrangler.toml
 
       - name: Sync Discord secrets to Cloudflare Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          RAW_CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DISCORD_PUBLIC_KEY: ${{ secrets.DISCORD_PUBLIC_KEY }}
           DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
         run: |
+          if [[ "$RAW_CF_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
+            export CLOUDFLARE_ACCOUNT_ID="$RAW_CF_ACCOUNT_ID"
+          else
+            unset CLOUDFLARE_ACCOUNT_ID
+          fi
           printf '%s' "$DISCORD_PUBLIC_KEY" | npx -y wrangler@latest secret put DISCORD_PUBLIC_KEY --config discord-bot/wrangler.toml
           printf '%s' "$DISCORD_APPLICATION_ID" | npx -y wrangler@latest secret put DISCORD_APPLICATION_ID --config discord-bot/wrangler.toml
 
