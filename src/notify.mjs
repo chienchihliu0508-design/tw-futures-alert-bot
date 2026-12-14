@@ -1,7 +1,27 @@
 export function isValidDiscordWebhook(url) {
-  return /^https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/\d{10,25}\/[A-Za-z0-9_-]{20,}$/.test(
-    String(url || "").trim()
+  const s = String(url || "").trim().replace(/^["'<]+|["'>]+$/g, "")
+  return /^https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d{8,30}\/[A-Za-z0-9._-]{16,}\/?(?:\?[^\s]*)?$/.test(
+    s
   )
+}
+
+function diagnoseDiscordUrl(raw) {
+  const s = String(raw || "").trim().replace(/^["'<]+|["'>]+$/g, "")
+  if (!/^https?:\/\//i.test(s)) {
+    return "你填入的不是網址（可能是 Discord 帳號名稱或 ID）。請改貼 Discord 頻道的 Webhook 網址（開頭為 https://discord.com/api/webhooks/...）。"
+  }
+  try {
+    const u = new URL(s)
+    if (u.hostname.includes("discord.gg") || u.pathname.startsWith("/invite")) {
+      return "你貼的是 Discord 邀請連結（discord.gg），不是 Webhook 網址。請到頻道設定 → 整合 → Webhook → 複製 Webhook 網址。"
+    }
+    if (u.pathname.startsWith("/channels/")) {
+      return "你貼的是 Discord 頻道連結（/channels/...），不是 Webhook 網址。請到頻道設定 → 整合 → Webhook → 建立新 Webhook → 點「複製 Webhook 網址」。"
+    }
+    return `網址網域/路徑不符（收到 ${u.hostname}${u.pathname.split("/").slice(0, 3).join("/")}...），正確格式應為 https://discord.com/api/webhooks/數字ID/密鑰`
+  } catch {
+    return "網址格式無法解析，請重新複製完整的 Discord Webhook 網址（開頭為 https://discord.com/api/webhooks/...）。"
+  }
 }
 
 export function isValidTelegramToken(token) {
@@ -63,11 +83,12 @@ async function fetchWithTimeout(url, init, timeoutMs = 12000) {
 }
 
 export async function sendDiscord(webhookUrl, username, content, embeds) {
-  if (!isValidDiscordWebhook(webhookUrl)) {
-    return { ok: false, error: "DISCORD_WEBHOOK_URL 格式不正確" }
+  const cleaned = String(webhookUrl || "").trim().replace(/^["'<]+|["'>]+$/g, "")
+  if (!isValidDiscordWebhook(cleaned)) {
+    return { ok: false, error: diagnoseDiscordUrl(cleaned) }
   }
   try {
-    const res = await fetchWithTimeout(webhookUrl.trim(), {
+    const res = await fetchWithTimeout(cleaned, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
