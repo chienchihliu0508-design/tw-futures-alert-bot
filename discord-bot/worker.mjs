@@ -1,5 +1,4 @@
-import { runSSFScan } from "../src/scan-ssf.mjs"
-import { runMXFScan } from "../src/scan-mxf.mjs"
+import { SSF_CATALOG } from "./ssf-catalog.mjs"
 
 const SSF_URL = "https://tw-ssf-scanner.netlify.app"
 const MXF_URL = "https://tw-mxf-scanner.netlify.app"
@@ -41,11 +40,13 @@ function fmtSignPct(v) {
   return v == null || !Number.isFinite(v) ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`
 }
 
-function verdictMetaSSF(verdict) {
-  if (verdict === "LONG_SIGNAL") return { badge: "🟢 做多起爆 (LONG 5/5)", color: 0x0f7b4b }
-  if (verdict === "SHORT_SIGNAL") return { badge: "🔴 做空起爆 (SHORT 5/5)", color: 0xc0262d }
-  if (verdict === "COMPRESSED_WATCH") return { badge: "🟡 波動壓縮蓄勢中 (WATCH)", color: 0xb45309 }
-  return { badge: "⚪ 空手觀望 (PASS)", color: 0x475569 }
+function normZh(s) {
+  return String(s || "")
+    .trim()
+    .toUpperCase()
+    .replace(/臺/g, "台")
+    .replace(/(?:個股|股票)?期貨?$/u, "")
+    .replace(/\s+/g, "")
 }
 
 const INDEX_ALIASES = new Map([
@@ -78,6 +79,68 @@ export function resolveIndexAlias(raw) {
   return INDEX_ALIASES.get(norm) || null
 }
 
+// Instant local lookup across all 294 TAIFEX SSF/ETF contracts (exact > prefix > substring)
+export function resolveSSFFromCatalog(rawQuery, catalog = SSF_CATALOG) {
+  const raw = String(rawQuery || "").trim()
+  if (!raw) return null
+  const upper = raw.toUpperCase()
+
+  // 1. Direct CID match (e.g. CDF, OPF) or 2-letter prefix (CD -> CDF)
+  const byCid = catalog.find((c) => c.cid === upper)
+  if (byCid) return byCid
+  if (upper.length === 2) {
+    const by2 = catalog.find((c) => c.cid === `${upper}F`)
+    if (by2) return by2
+  }
+
+  // 2. Stock ID match (e.g. 2330, 2345, 0050)
+  const byStock = catalog.find((c) => c.stockId === upper)
+  if (byStock) return byStock
+
+  // 3. Chinese name match (exact > prefix > contains; catalog already sorted by volume desc)
+  const qNorm = normZh(raw)
+  if (qNorm.length >= 2) {
+    let exact = null
+    let prefix = null
+    let substr = null
+    for (const c of catalog) {
+      const cname = normZh(c.name)
+      if (!exact && cname === qNorm) {
+        exact = c
+        break
+      }
+      if (!prefix && cname.startsWith(qNorm)) prefix = c
+      else if (!substr && cname.includes(qNorm)) substr = c
+    }
+    return exact || prefix || substr
+  }
+  return null
+}
+
+function verdictMetaSSF(verdict) {
+  if (verdict === "LONG_SIGNAL") return { badge: "🟢 做多起爆 (LONG 5/5)", color: 0x0f7b4b }
+  if (verdict === "SHORT_SIGNAL") return { badge: "🔴 做空起爆 (SHORT 5/5)", color: 0xc0262d }
+  if (verdict === "COMPRESSED_WATCH") return { badge: "🟡 波動壓縮蓄勢中 (WATCH)", color: 0xb45309 }
+  return { badge: "⚪ 空手觀望 (PASS)", color: 0x475569 }
+}
+
+async function fetchJsonWithTimeout(url, timeoutMs = 15000) {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, {
+      headers: { accept: "application/json" },
+      signal: ctrl.signal,
+    })
+    if (!res.ok) {
+      throw new Error(`上游掃描 API 回傳 HTTP ${res.status}`)
+    }
+    return await res.json()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export async function buildUnifiedQueryResponse(rawQuery, presetKey) {
   const idxMarket = resolveIndexAlias(rawQuery)
   if (idxMarket) {
@@ -101,24 +164,43 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
     }
   }
 
-  // Also allow index aliases if someone types `/ssf 小台`
   const idxMarket = resolveIndexAlias(token)
   if (idxMarket) {
     return buildMXFQueryResponse(idxMarket, "v4")
   }
 
-  // Run ultra-fast single-ticker scan (only 1 FinMind call instead of 15+)
-  const scanData = await runSSFScan({
-    mode: "custom_only",
-    presetKey,
-    rawCustom: token,
-  })
+  const localMatch = resolveSSFFromCatalog(token)
+  const queryCode = localMatch ? localMatch.cid : token.toUpperCase().replace(/[^A-Z0-9]/g, "")
 
-  const resolvedCid = scanData.resolvedCustomCids?.[0]
-  const upperTok = token.toUpperCase()
+  if (!queryCode) {
+    return {
+      embeds: [
+        {
+          title: `❌ 找不到「${token}」對應的上市個股／ETF 期貨`,
+          description: [
+            `目前臺灣期貨交易所共有 **${SSF_CATALOG.length}** 檔個股／ETF 期貨。`,
+            `• 可直接輸入中文股名（如 \`台積電\`、\`聯電\`、\`智邦\`、\`台灣50\`）、4 碼股號（如 \`2345\`）或期貨代碼（如 \`OPF\`）。`,
+            `• 想查指數期貨可直接輸入 \`小台\`、\`微台\` 或 \`大台\`。`,
+          ].join("\n"),
+          url: SSF_URL,
+          color: 0xc0262d,
+        },
+      ],
+    }
+  }
+
+  // Relay through our live AWS-hosted scanner API (bypasses Cloudflare->TAIFEX HTTP 520 WAF block)
+  const apiUrl = `${SSF_URL}/api/scan-ssf?mode=core&preset=${encodeURIComponent(presetKey)}&custom=${encodeURIComponent(queryCode)}`
+  const scanData = await fetchJsonWithTimeout(apiUrl, 20000)
+
+  if (!scanData?.ok) {
+    throw new Error(scanData?.error || "無法取得個股期貨即時掃描資料")
+  }
+
+  const resolvedCid = scanData.resolvedCustomCids?.[0] || queryCode
   const item =
-    (resolvedCid && scanData.items.find((i) => i.cid === resolvedCid)) ||
-    scanData.items.find((i) => i.cid === upperTok || i.stockId === upperTok)
+    (scanData.items || []).find((i) => i.cid === resolvedCid) ||
+    (scanData.items || []).find((i) => i.stockId === queryCode)
 
   if (!item) {
     return {
@@ -126,9 +208,8 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
         {
           title: `❌ 找不到「${token}」對應的上市個股／ETF 期貨`,
           description: [
-            `目前臺灣期貨交易所共有 **${scanData.counts?.totalListedTaifex ?? 294}** 檔個股／ETF 期貨。`,
+            `目前臺灣期貨交易所共有 **${scanData.counts?.totalListedTaifex ?? SSF_CATALOG.length}** 檔個股／ETF 期貨。`,
             `• 可直接輸入中文股名（如 \`台積電\`、\`聯電\`、\`智邦\`、\`台灣50\`）、4 碼股號（如 \`2345\`）或期貨代碼（如 \`OPF\`）。`,
-            `• 想查指數期貨可直接輸入 \`小台\`、\`微台\` 或 \`大台\`。`,
             `• 若為小型高價股期（如小台積電 \`QFF\`），請直接查 \`台積電\` 或 \`2330\` 並以 100 股換算口數。`,
           ].join("\n"),
           url: SSF_URL,
@@ -219,7 +300,14 @@ export async function buildMXFQueryResponse(market = "mxf", presetKey = "v4") {
   const mkt = ["mxf", "tmf", "txf"].includes(String(market).toLowerCase())
     ? String(market).toLowerCase()
     : "mxf"
-  const data = await runMXFScan({ market: mkt, presetKey })
+
+  const apiUrl = `${MXF_URL}/api/scan?market=${encodeURIComponent(mkt)}&preset=${encodeURIComponent(presetKey)}`
+  const data = await fetchJsonWithTimeout(apiUrl, 15000)
+
+  if (!data?.ok) {
+    throw new Error(data?.error || "無法取得小台指即時掃描資料")
+  }
+
   const scan = data.scan || {}
   const tp = scan.tradePlan || {}
   const ind = scan.latestIndicators || {}
@@ -305,7 +393,8 @@ export default {
         JSON.stringify({
           ok: true,
           service: "tw-futures-discord-bot",
-          commands: ["/ssf <code>", "/mxf [mxf|tmf|txf]"],
+          catalogCount: SSF_CATALOG.length,
+          commands: ["/q <名稱或代號>", "/ssf <代號>", "/mxf [mxf|tmf|txf]"],
         }),
         { headers: { "content-type": "application/json; charset=utf-8" } }
       )
@@ -332,7 +421,7 @@ export default {
       })
     }
 
-    // Type 2: Application Slash Command (/ssf, /mxf)
+    // Type 2: Application Slash Command (/q, /ssf, /mxf)
     if (interaction.type === 2) {
       const cmdName = interaction.data?.name
       const opts = Object.fromEntries(
@@ -360,7 +449,7 @@ export default {
               embeds: [
                 {
                   title: "⚠️ 查詢即時行情失敗",
-                  description: String(err?.message || "期交所或 FinMind 暫時無回應，請稍後再試。"),
+                  description: String(err?.message || "即時行情來源暫時無回應，請稍後再試。"),
                   color: 0xc0262d,
                 },
               ],
@@ -369,7 +458,7 @@ export default {
         })()
       )
 
-      // Type 5: Deferred channel message with source ("Thinking...") to beat Discord's 3-second deadline
+      // Type 5: Deferred channel message with source ("Thinking...")
       return new Response(JSON.stringify({ type: 5 }), {
         headers: { "content-type": "application/json" },
       })
