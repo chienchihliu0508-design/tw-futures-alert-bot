@@ -1,12 +1,27 @@
+function extractCleanDiscordUrl(raw) {
+  const s = String(raw || "").trim().replace(/^["'<]+|["'>]+$/g, "")
+  // If user accidentally pasted extra text or newlines around the URL, extract the first https URL
+  const m = s.match(/https:\/\/[^\s"'<>]+/i)
+  return m ? m[0] : s
+}
+
 export function isValidDiscordWebhook(url) {
-  const s = String(url || "").trim().replace(/^["'<]+|["'>]+$/g, "")
-  return /^https:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d{8,30}\/[A-Za-z0-9._-]{16,}\/?(?:\?[^\s]*)?$/.test(
-    s
-  )
+  const s = extractCleanDiscordUrl(url)
+  try {
+    const u = new URL(s)
+    if (u.protocol !== "https:") return false
+    if (!/^(?:canary\.|ptb\.)?discord(?:app)?\.com$/i.test(u.hostname)) return false
+    const m = u.pathname.match(/^\/api\/(?:v\d+\/)?webhooks\/([^/]+)\/([^/]+)\/?$/)
+    if (!m) return false
+    if (m[1] === "..." || m[2] === "...") return false
+    return true
+  } catch {
+    return false
+  }
 }
 
 function diagnoseDiscordUrl(raw) {
-  const s = String(raw || "").trim().replace(/^["'<]+|["'>]+$/g, "")
+  const s = extractCleanDiscordUrl(raw)
   if (!/^https?:\/\//i.test(s)) {
     return "你填入的不是網址（可能是 Discord 帳號名稱或 ID）。請改貼 Discord 頻道的 Webhook 網址（開頭為 https://discord.com/api/webhooks/...）。"
   }
@@ -18,7 +33,8 @@ function diagnoseDiscordUrl(raw) {
     if (u.pathname.startsWith("/channels/")) {
       return "你貼的是 Discord 頻道連結（/channels/...），不是 Webhook 網址。請到頻道設定 → 整合 → Webhook → 建立新 Webhook → 點「複製 Webhook 網址」。"
     }
-    return `網址網域/路徑不符（收到 ${u.hostname}${u.pathname.split("/").slice(0, 3).join("/")}...），正確格式應為 https://discord.com/api/webhooks/數字ID/密鑰`
+    const segs = u.pathname.split("/").filter(Boolean)
+    return `Discord Webhook 網址不完整（路徑段數 ${segs.length}，請確認有完整複製到最後一長串密鑰，不要留成 "..."）。`
   } catch {
     return "網址格式無法解析，請重新複製完整的 Discord Webhook 網址（開頭為 https://discord.com/api/webhooks/...）。"
   }
@@ -83,7 +99,7 @@ async function fetchWithTimeout(url, init, timeoutMs = 12000) {
 }
 
 export async function sendDiscord(webhookUrl, username, content, embeds) {
-  const cleaned = String(webhookUrl || "").trim().replace(/^["'<]+|["'>]+$/g, "")
+  const cleaned = extractCleanDiscordUrl(webhookUrl)
   if (!isValidDiscordWebhook(cleaned)) {
     return { ok: false, error: diagnoseDiscordUrl(cleaned) }
   }
