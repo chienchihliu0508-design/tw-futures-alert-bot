@@ -1,4 +1,4 @@
-name: Deploy Discord Slash Bot (/ssf + /mxf)
+name: Deploy Discord Slash Bot (/ssf + /mxf + Cron)
 
 on:
   workflow_dispatch:
@@ -34,11 +34,12 @@ jobs:
             exit 1
           fi
 
-      - name: Ensure Cloudflare workers.dev subdomain exists
+      - name: Ensure Cloudflare subdomain and KV dedup namespace exist
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           node --input-type=module -e '
+            import fs from "node:fs";
             const token = process.env.CLOUDFLARE_API_TOKEN;
             const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
             const accRes = await fetch("https://api.cloudflare.com/client/v4/accounts", { headers });
@@ -46,6 +47,8 @@ jobs:
             const accId = accJson?.result?.[0]?.id;
             if (!accId) throw new Error("無法取得 Cloudflare Account ID: " + JSON.stringify(accJson?.errors));
             console.log("Account ID detected:", accId.slice(0, 6) + "...");
+
+            // 1. Ensure workers.dev subdomain
             const subRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accId}/workers/subdomain`, { headers });
             const subJson = await subRes.json().catch(() => ({}));
             if (subRes.ok && subJson?.result?.subdomain) {
@@ -63,26 +66,82 @@ jobs:
               }
               console.log("Registered workers.dev subdomain:", putJson.result.subdomain + ".workers.dev");
             }
+
+            // 2. Ensure KV namespace "tw-futures-alert-state" for 72h alert deduplication
+            let kvId = null;
+            const kvListRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accId}/storage/kv/namespaces?per_page=100`, { headers });
+            const kvListJson = await kvListRes.json().catch(() => ({}));
+            if (kvListRes.ok && Array.isArray(kvListJson?.result)) {
+              const existing = kvListJson.result.find((ns) => ns.title === "tw-futures-alert-state");
+              if (existing?.id) kvId = existing.id;
+            }
+            if (!kvId) {
+              const kvCreateRes = await fetch(`https://api.cloudflare.com/client/v4/accounts/${accId}/storage/kv/namespaces`, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({ title: "tw-futures-alert-state" })
+              });
+              const kvCreateJson = await kvCreateRes.json().catch(() => ({}));
+              if (kvCreateRes.ok && kvCreateJson?.result?.id) {
+                kvId = kvCreateJson.result.id;
+                console.log("Created Cloudflare KV namespace tw-futures-alert-state");
+              } else {
+                console.warn("KV creation skipped (will use in-memory dedup):", JSON.stringify(kvCreateJson?.errors || kvCreateJson));
+              }
+            } else {
+              console.log("Found existing Cloudflare KV namespace tw-futures-alert-state");
+            }
+
+            if (kvId) {
+              const tomlPath = "discord-bot/wrangler.toml";
+              const toml = fs.readFileSync(tomlPath, "utf8");
+              if (!toml.includes("ALERT_STATE")) {
+                fs.appendFileSync(tomlPath, `\n[[kv_namespaces]]\nbinding = "ALERT_STATE"\nid = "${kvId}"\n`);
+              }
+            }
           '
 
-      - name: Deploy Cloudflare Worker
+      - name: Deploy Cloudflare Worker (Slash Commands + 15m/13:15 Cron)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           RAW_CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          ENABLE_SSF: ${{ vars.ENABLE_SSF || 'true' }}
+          ENABLE_MXF: ${{ vars.ENABLE_MXF || 'true' }}
+          SSF_MODE: ${{ vars.SSF_MODE || 'dynamic' }}
+          SSF_PRESET: ${{ vars.SSF_PRESET || 'v4_freq' }}
+          SSF_CUSTOM_TICKERS: ${{ vars.SSF_CUSTOM_TICKERS || '' }}
+          MXF_MARKET: ${{ vars.MXF_MARKET || 'mxf' }}
+          MXF_PRESET: ${{ vars.MXF_PRESET || 'v4' }}
+          MXF_INCLUDE_NIGHT: ${{ vars.MXF_INCLUDE_NIGHT || 'true' }}
+          NOTIFY_WATCH: ${{ vars.NOTIFY_WATCH || 'true' }}
+          NOTIFY_CLOSE_SUMMARY: ${{ vars.NOTIFY_CLOSE_SUMMARY || 'true' }}
         run: |
           if [[ "$RAW_CF_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
             export CLOUDFLARE_ACCOUNT_ID="$RAW_CF_ACCOUNT_ID"
           else
             unset CLOUDFLARE_ACCOUNT_ID
           fi
-          npx -y wrangler@latest deploy --config discord-bot/wrangler.toml
+          npx -y wrangler@latest deploy --config discord-bot/wrangler.toml \
+            --var "ENABLE_SSF:${ENABLE_SSF}" \
+            --var "ENABLE_MXF:${ENABLE_MXF}" \
+            --var "SSF_MODE:${SSF_MODE}" \
+            --var "SSF_PRESET:${SSF_PRESET}" \
+            --var "SSF_CUSTOM_TICKERS:${SSF_CUSTOM_TICKERS}" \
+            --var "MXF_MARKET:${MXF_MARKET}" \
+            --var "MXF_PRESET:${MXF_PRESET}" \
+            --var "MXF_INCLUDE_NIGHT:${MXF_INCLUDE_NIGHT}" \
+            --var "NOTIFY_WATCH:${NOTIFY_WATCH}" \
+            --var "NOTIFY_CLOSE_SUMMARY:${NOTIFY_CLOSE_SUMMARY}"
 
-      - name: Sync Discord secrets to Cloudflare Worker
+      - name: Sync Discord & Telegram secrets to Cloudflare Worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           RAW_CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DISCORD_PUBLIC_KEY: ${{ secrets.DISCORD_PUBLIC_KEY }}
           DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
           if [[ "$RAW_CF_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
             export CLOUDFLARE_ACCOUNT_ID="$RAW_CF_ACCOUNT_ID"
@@ -91,8 +150,17 @@ jobs:
           fi
           printf '%s' "$DISCORD_PUBLIC_KEY" | npx -y wrangler@latest secret put DISCORD_PUBLIC_KEY --config discord-bot/wrangler.toml
           printf '%s' "$DISCORD_APPLICATION_ID" | npx -y wrangler@latest secret put DISCORD_APPLICATION_ID --config discord-bot/wrangler.toml
+          if [ -n "$DISCORD_WEBHOOK_URL" ]; then
+            printf '%s' "$DISCORD_WEBHOOK_URL" | npx -y wrangler@latest secret put DISCORD_WEBHOOK_URL --config discord-bot/wrangler.toml
+          fi
+          if [ -n "$TELEGRAM_BOT_TOKEN" ]; then
+            printf '%s' "$TELEGRAM_BOT_TOKEN" | npx -y wrangler@latest secret put TELEGRAM_BOT_TOKEN --config discord-bot/wrangler.toml
+          fi
+          if [ -n "$TELEGRAM_CHAT_ID" ]; then
+            printf '%s' "$TELEGRAM_CHAT_ID" | npx -y wrangler@latest secret put TELEGRAM_CHAT_ID --config discord-bot/wrangler.toml
+          fi
 
-      - name: Register /ssf and /mxf Slash Commands in Discord
+      - name: Register /q, /ssf and /mxf Slash Commands in Discord
         env:
           DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}

@@ -1,4 +1,13 @@
 import { SSF_CATALOG } from "./ssf-catalog.mjs"
+import { dispatchAlerts, getTaipeiClock, pruneSentKeys } from "../src/notify.mjs"
+import {
+  buildMXFSignalPayload,
+  buildMXFSummaryPayload,
+  buildMXFWatchPayload,
+  buildSSFBreakoutPayload,
+  buildSSFCloseSummaryPayload,
+  buildSSFWatchPayload,
+} from "../src/formatters.mjs"
 
 const SSF_URL = "https://tw-ssf-scanner.netlify.app"
 const MXF_URL = "https://tw-mxf-scanner.netlify.app"
@@ -49,6 +58,11 @@ function normZh(s) {
     .replace(/\s+/g, "")
 }
 
+function envBool(val, fallback) {
+  if (val == null || String(val).trim() === "") return fallback
+  return !["0", "false", "no", "off"].includes(String(val).trim().toLowerCase())
+}
+
 const INDEX_ALIASES = new Map([
   ["小台", "mxf"],
   ["小台指", "mxf"],
@@ -85,7 +99,6 @@ export function resolveSSFFromCatalog(rawQuery, catalog = SSF_CATALOG) {
   if (!raw) return null
   const upper = raw.toUpperCase()
 
-  // 1. Direct CID match (e.g. CDF, OPF) or 2-letter prefix (CD -> CDF)
   const byCid = catalog.find((c) => c.cid === upper)
   if (byCid) return byCid
   if (upper.length === 2) {
@@ -93,11 +106,9 @@ export function resolveSSFFromCatalog(rawQuery, catalog = SSF_CATALOG) {
     if (by2) return by2
   }
 
-  // 2. Stock ID match (e.g. 2330, 2345, 0050)
   const byStock = catalog.find((c) => c.stockId === upper)
   if (byStock) return byStock
 
-  // 3. Chinese name match (exact > prefix > contains; catalog already sorted by volume desc)
   const qNorm = normZh(raw)
   if (qNorm.length >= 2) {
     let exact = null
@@ -124,7 +135,7 @@ function verdictMetaSSF(verdict) {
   return { badge: "⚪ 空手觀望 (PASS)", color: 0x475569 }
 }
 
-async function fetchJsonWithTimeout(url, timeoutMs = 15000) {
+async function fetchJsonWithTimeout(url, timeoutMs = 20000) {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), timeoutMs)
   try {
@@ -189,7 +200,6 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
     }
   }
 
-  // Relay through our live AWS-hosted scanner API (bypasses Cloudflare->TAIFEX HTTP 520 WAF block)
   const apiUrl = `${SSF_URL}/api/scan-ssf?mode=core&preset=${encodeURIComponent(presetKey)}&custom=${encodeURIComponent(queryCode)}`
   const scanData = await fetchJsonWithTimeout(apiUrl, 20000)
 
@@ -386,14 +396,262 @@ async function patchDiscordFollowup(appId, interactionToken, payload) {
   }
 }
 
+// --- Exact-Second Cloudflare Cron Scheduler (Every 15m + 13:15 Close Confirm) ---
+let memoryDedup = {}
+
+async function loadDedup(env) {
+  if (env.ALERT_STATE) {
+    try {
+      const parsed = await env.ALERT_STATE.get("sent_keys", { type: "json" })
+      return pruneSentKeys(parsed || {}, 72)
+    } catch {
+      // fall back to memory
+    }
+  }
+  return pruneSentKeys(memoryDedup, 72)
+}
+
+async function saveDedup(env, sentKeys, lastRunSummary) {
+  memoryDedup = sentKeys
+  if (env.ALERT_STATE) {
+    try {
+      await env.ALERT_STATE.put("sent_keys", JSON.stringify(sentKeys))
+      if (lastRunSummary) {
+        await env.ALERT_STATE.put("last_run", JSON.stringify(lastRunSummary))
+      }
+    } catch (e) {
+      console.error("KV save error:", e?.message || e)
+    }
+  }
+}
+
+function isSSFMarketWindow(clock) {
+  return clock.dow >= 1 && clock.dow <= 5 && clock.totalMin >= 8 * 60 + 55 && clock.totalMin <= 13 * 60 + 35
+}
+
+function isMXFMarketWindow(clock, includeNight) {
+  if (clock.dow >= 1 && clock.dow <= 5 && clock.totalMin >= 8 * 60 + 50 && clock.totalMin <= 13 * 60 + 45) {
+    return { active: true, session: "day" }
+  }
+  if (includeNight) {
+    if (clock.dow >= 1 && clock.dow <= 5 && clock.totalMin >= 15 * 60) {
+      return { active: true, session: "night" }
+    }
+    if (clock.dow >= 2 && clock.dow <= 6 && clock.totalMin <= 5 * 60 + 5) {
+      return { active: true, session: "night" }
+    }
+  }
+  return { active: false, session: "closed" }
+}
+
+function normalizeCustomTickersForRelay(rawCustom) {
+  return Array.from(
+    new Set(
+      String(rawCustom || "")
+        .split(/[\s,，;、]+/)
+        .map((t) => t.trim())
+        .filter(Boolean)
+        .map((t) => {
+          const hit = resolveSSFFromCatalog(t)
+          return hit ? hit.cid : t.toUpperCase().replace(/[^A-Z0-9]/g, "")
+        })
+        .filter((t) => /^[A-Z0-9]{2,6}$/.test(t))
+    )
+  ).slice(0, 10)
+}
+
+export async function runScheduledScan(env, nowMs = Date.now()) {
+  const clock = getTaipeiClock(nowMs)
+  const creds = {
+    discordWebhookUrl: String(env.DISCORD_WEBHOOK_URL || "").trim(),
+    telegramBotToken: String(env.TELEGRAM_BOT_TOKEN || "").trim(),
+    telegramChatId: String(env.TELEGRAM_CHAT_ID || "").trim(),
+  }
+
+  if (!creds.discordWebhookUrl && !(creds.telegramBotToken && creds.telegramChatId)) {
+    return { ok: false, skipped: "no_channels", at: clock.iso }
+  }
+
+  const cfg = {
+    enableSSF: envBool(env.ENABLE_SSF, true),
+    enableMXF: envBool(env.ENABLE_MXF, true),
+    ssfMode: String(env.SSF_MODE || "dynamic").toLowerCase() === "core" ? "core" : "dynamic",
+    ssfPreset: String(env.SSF_PRESET || "v4_freq").toLowerCase(),
+    ssfCustom: normalizeCustomTickersForRelay(env.SSF_CUSTOM_TICKERS || "").join(","),
+    mxfMarket: String(env.MXF_MARKET || "mxf").toLowerCase(),
+    mxfPreset: String(env.MXF_PRESET || "v4").toLowerCase(),
+    mxfIncludeNight: envBool(env.MXF_INCLUDE_NIGHT, true),
+    notifyWatch: envBool(env.NOTIFY_WATCH, true),
+    notifyCloseSummary: envBool(env.NOTIFY_CLOSE_SUMMARY, true),
+  }
+
+  const sentKeys = await loadDedup(env)
+  const nowIso = new Date(nowMs).toISOString()
+  // Exact 13:15 TPE close confirmation window (Cloudflare Cron fires at 13:15:00 ±1s; 13:13-13:25 safe window + daily dedup)
+  const isCloseConfirm =
+    clock.dow >= 1 &&
+    clock.dow <= 5 &&
+    clock.totalMin >= 13 * 60 + 13 &&
+    clock.totalMin <= 13 * 60 + 25
+
+  const notes = []
+  let sentCount = 0
+
+  // A. SSF Daily Swing Scan (Mon-Fri 08:55-13:35 TPE)
+  if (cfg.enableSSF && isSSFMarketWindow(clock)) {
+    try {
+      const apiUrl = `${SSF_URL}/api/scan-ssf?mode=${encodeURIComponent(cfg.ssfMode)}&preset=${encodeURIComponent(cfg.ssfPreset)}${cfg.ssfCustom ? `&custom=${encodeURIComponent(cfg.ssfCustom)}` : ""}`
+      const ssfData = await fetchJsonWithTimeout(apiUrl, 22000)
+      if (ssfData?.ok) {
+        const items = ssfData.items || []
+        if (isCloseConfirm && cfg.notifyCloseSummary) {
+          const closeKey = `SSF|${clock.dateStr}|CLOSE_1315`
+          if (!sentKeys[closeKey]) {
+            const payload = buildSSFCloseSummaryPayload(ssfData)
+            const res = await dispatchAlerts(creds, payload, "台股個股期貨 V4 掃描機器人")
+            if (res.anySuccess) {
+              sentCount += 1
+              sentKeys[closeKey] = nowIso
+              for (const it of items) {
+                if (it.verdict === "LONG_SIGNAL" || it.verdict === "SHORT_SIGNAL") {
+                  sentKeys[`SSF|${clock.dateStr}|${it.cid}|${it.verdict}`] = nowIso
+                }
+              }
+              notes.push("SSF 13:15 尾盤確認已發送")
+            }
+          }
+        } else {
+          const newBreakouts = items.filter(
+            (it) =>
+              (it.verdict === "LONG_SIGNAL" || it.verdict === "SHORT_SIGNAL") &&
+              !sentKeys[`SSF|${clock.dateStr}|${it.cid}|${it.verdict}`]
+          )
+          if (newBreakouts.length > 0) {
+            const payload = buildSSFBreakoutPayload(newBreakouts, clock.iso, ssfData.preset?.name || "V4")
+            const res = await dispatchAlerts(creds, payload, "台股個股期貨 V4 掃描機器人")
+            if (res.anySuccess) {
+              sentCount += 1
+              for (const it of newBreakouts) {
+                sentKeys[`SSF|${clock.dateStr}|${it.cid}|${it.verdict}`] = nowIso
+              }
+              notes.push(`SSF 推播 ${newBreakouts.length} 檔新起爆`)
+            }
+          }
+
+          if (cfg.notifyWatch) {
+            const newWatches = items.filter(
+              (it) =>
+                it.verdict === "COMPRESSED_WATCH" &&
+                !sentKeys[`SSF|${clock.dateStr}|${it.cid}|WATCH`]
+            )
+            if (newWatches.length > 0) {
+              const payload = buildSSFWatchPayload(newWatches, clock.iso, ssfData.preset?.name || "V4")
+              const res = await dispatchAlerts(creds, payload, "台股個股期貨 V4 掃描機器人")
+              if (res.anySuccess) {
+                sentCount += 1
+                for (const it of newWatches) {
+                  sentKeys[`SSF|${clock.dateStr}|${it.cid}|WATCH`] = nowIso
+                }
+                notes.push(`SSF 推播 ${newWatches.length} 檔蓄勢觀察`)
+              }
+            }
+          }
+        }
+        if (notes.length === 0) notes.push(`SSF 掃描 ${items.length} 檔無新訊號`)
+      }
+    } catch (err) {
+      notes.push(`SSF 錯誤: ${err?.message || err}`)
+    }
+  }
+
+  // B. MXF 15m Scan (Day + Optional Night)
+  const mxfSess = isMXFMarketWindow(clock, cfg.mxfIncludeNight)
+  if (cfg.enableMXF && mxfSess.active) {
+    try {
+      const apiUrl = `${MXF_URL}/api/scan?market=${encodeURIComponent(cfg.mxfMarket)}&preset=${encodeURIComponent(cfg.mxfPreset)}`
+      const mxfData = await fetchJsonWithTimeout(apiUrl, 15000)
+      if (mxfData?.ok) {
+        const scan = mxfData.scan || {}
+        if (isCloseConfirm && cfg.notifyCloseSummary) {
+          const closeKey = `MXF|${clock.dateStr}|CLOSE_1315`
+          if (!sentKeys[closeKey]) {
+            const payload = buildMXFSummaryPayload(mxfData)
+            const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
+            if (res.anySuccess) {
+              sentCount += 1
+              sentKeys[closeKey] = nowIso
+              notes.push("MXF 13:15 尾盤確認已發送")
+            }
+          }
+        }
+
+        if (scan.verdict === "LONG_SIGNAL" || scan.verdict === "SHORT_SIGNAL") {
+          const barLabel = scan.latestBar?.label || `${clock.dateStr} ${clock.hmStr}`
+          const sigKey = `MXF|${barLabel}|${scan.verdict}`
+          if (!sentKeys[sigKey]) {
+            const payload = buildMXFSignalPayload(
+              mxfData,
+              mxfSess.session === "night"
+                ? "🚨 【夜盤 15m 起爆訊號】小台指 V4"
+                : "🚨 【日盤 15m 起爆訊號】小台指 V4"
+            )
+            const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
+            if (res.anySuccess) {
+              sentCount += 1
+              sentKeys[sigKey] = nowIso
+              notes.push(`MXF 推播 ${scan.verdict}`)
+            }
+          }
+        } else if (scan.verdict === "COMPRESSED_WATCH" && cfg.notifyWatch) {
+          const bucket2h = Math.floor(clock.hh / 2)
+          const watchKey = `MXF|${clock.dateStr}|${mxfSess.session}|H${bucket2h}|WATCH`
+          if (!sentKeys[watchKey]) {
+            const payload = buildMXFWatchPayload(mxfData)
+            const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
+            if (res.anySuccess) {
+              sentCount += 1
+              sentKeys[watchKey] = nowIso
+              notes.push("MXF 推播 15m 蓄勢提醒")
+            }
+          }
+        } else {
+          notes.push(`MXF (${mxfSess.session}) ${scan.verdict || "PASS"}`)
+        }
+      }
+    } catch (err) {
+      notes.push(`MXF 錯誤: ${err?.message || err}`)
+    }
+  }
+
+  const summary = {
+    ok: true,
+    at: clock.iso,
+    sentCount,
+    notes,
+  }
+  await saveDedup(env, sentKeys, summary)
+  console.log("[cf-cron]", JSON.stringify(summary))
+  return summary
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
+      let lastRun = null
+      if (env.ALERT_STATE) {
+        try {
+          lastRun = await env.ALERT_STATE.get("last_run", { type: "json" })
+        } catch {
+          // ignore
+        }
+      }
       return new Response(
         JSON.stringify({
           ok: true,
           service: "tw-futures-discord-bot",
           catalogCount: SSF_CATALOG.length,
+          cronEnabled: true,
+          lastCronRun: lastRun,
           commands: ["/q <名稱或代號>", "/ssf <代號>", "/mxf [mxf|tmf|txf]"],
         }),
         { headers: { "content-type": "application/json; charset=utf-8" } }
@@ -414,14 +672,12 @@ export default {
 
     const interaction = JSON.parse(rawBody)
 
-    // Type 1: Discord PING verification handshake
     if (interaction.type === 1) {
       return new Response(JSON.stringify({ type: 1 }), {
         headers: { "content-type": "application/json" },
       })
     }
 
-    // Type 2: Application Slash Command (/q, /ssf, /mxf)
     if (interaction.type === 2) {
       const cmdName = interaction.data?.name
       const opts = Object.fromEntries(
@@ -458,7 +714,6 @@ export default {
         })()
       )
 
-      // Type 5: Deferred channel message with source ("Thinking...")
       return new Response(JSON.stringify({ type: 5 }), {
         headers: { "content-type": "application/json" },
       })
@@ -467,5 +722,9 @@ export default {
     return new Response(JSON.stringify({ type: 4, data: { content: "未知的互動類型" } }), {
       headers: { "content-type": "application/json" },
     })
+  },
+
+  async scheduled(_controller, env, ctx) {
+    ctx.waitUntil(runScheduledScan(env))
   },
 }

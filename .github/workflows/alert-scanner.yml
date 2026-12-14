@@ -1,11 +1,8 @@
-name: TW Futures V4 Alert Scanner (SSF + MXF)
+name: TW Futures V4 Alert Scanner (Manual Test / Backup)
 
+# 定時自動排程已升級移轉至 Cloudflare Workers Cron Triggers（誤差 ±1 秒精準觸發），
+# 本工作流保留手動測試（test）與立即推播盤況（summary_now）功能，避免重複推播。
 on:
-  schedule:
-    # 台灣週一～五 日盤 08:00–13:45 (UTC 00:00–05:45)：每 15 分鐘掃描個股期貨＋小台指，並於 13:15 觸發尾盤確認
-    - cron: "*/15 0-5 * * 1-5"
-    # 台灣週一～五 夜盤 15:00–次日 05:00 (UTC 07:00–21:00)：每 15 分鐘掃描小台指 15m（可在 Variables 關閉夜盤）
-    - cron: "*/15 7-21 * * 1-5"
   workflow_dispatch:
     inputs:
       run_mode:
