@@ -517,13 +517,25 @@ async function runSSFScan(opts) {
       targetMap.set(c.cid, { ...c });
     }
   }
+  const normZh = (s) =>
+    String(s || "")
+      .trim()
+      .toUpperCase()
+      .replace(/臺/g, "台")
+      .replace(/(?:個股|股票)?期貨?$/u, "")
+      .replace(/\s+/g, "");
+
   const customTokens = Array.from(
     new Set(
-      rawCustom.split(/[\s,，;]+/).map((t) => t.trim().toUpperCase()).filter((t) => /^[A-Z0-9]{2,6}$/.test(t))
+      rawCustom
+        .split(/[\s,，;、]+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 1 && t.length <= 20)
     )
   ).slice(0, 10);
   const resolvedCustomCids = [];
-  for (const tok of customTokens) {
+  for (const rawTok of customTokens) {
+    const tok = rawTok.toUpperCase();
     let matchedCid = null;
     if (frontByCid.has(tok)) {
       matchedCid = tok;
@@ -531,9 +543,28 @@ async function runSSFScan(opts) {
       matchedCid = cidsByStockId.get(tok)[0];
     } else if (tok.length === 2 && frontByCid.has(`${tok}F`)) {
       matchedCid = `${tok}F`;
+    } else {
+      // Match by Chinese / ETF contract name across all 294 TAIFEX listed contracts (exact > prefix > contains; directory is already sorted by volume desc)
+      const qNorm = normZh(rawTok);
+      if (qNorm.length >= 2) {
+        let exact = null;
+        let prefix = null;
+        let substr = null;
+        for (const d of directory) {
+          const core = CORE_BY_CID.get(d.cid);
+          const candidates = [normZh(d.name), core ? normZh(core.name) : ""].filter(Boolean);
+          for (const cname of candidates) {
+            if (!exact && cname === qNorm) exact = d.cid;
+            else if (!prefix && cname.startsWith(qNorm)) prefix = d.cid;
+            else if (!substr && cname.includes(qNorm)) substr = d.cid;
+          }
+          if (exact) break;
+        }
+        matchedCid = exact || prefix || substr;
+      }
     }
     if (!matchedCid) {
-      unresolvedCustom.push(tok);
+      unresolvedCustom.push(rawTok);
       continue;
     }
     resolvedCustomCids.push(matchedCid);

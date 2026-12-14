@@ -8,12 +8,24 @@ if (!appId || !botToken) {
 
 const commands = [
   {
+    name: "q",
+    description: "輸入中文名稱或代號即查交易訊號與進出場價（例：台積電、聯電、小台、微台、2345）",
+    options: [
+      {
+        name: "name",
+        description: "輸入名稱或代號（如 台積電、聯電、智邦、小台、微台、大台、2330）",
+        type: 3, // STRING
+        required: true,
+      },
+    ],
+  },
+  {
     name: "ssf",
-    description: "查詢台灣個股／ETF 期貨最新 V4 狀態與建議進出場價格（例：2345、2330、OPF）",
+    description: "查詢台灣個股／ETF 期貨最新 V4 狀態與建議進出場價（例：台積電、聯電、2345、OPF）",
     options: [
       {
         name: "code",
-        description: "輸入 4 碼股票代號（如 2345、3037）或 3 碼期貨代碼（如 OPF、CDF）",
+        description: "輸入中文股名（如 台積電、聯電）、4 碼股號（2345）或期貨代碼（OPF）",
         type: 3, // STRING
         required: true,
       },

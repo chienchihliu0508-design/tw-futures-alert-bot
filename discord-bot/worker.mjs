@@ -48,22 +48,63 @@ function verdictMetaSSF(verdict) {
   return { badge: "⚪ 空手觀望 (PASS)", color: 0x475569 }
 }
 
-export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
-  const token = String(rawTicker || "")
+const INDEX_ALIASES = new Map([
+  ["小台", "mxf"],
+  ["小台指", "mxf"],
+  ["小台期", "mxf"],
+  ["小台指期", "mxf"],
+  ["小型台指", "mxf"],
+  ["MXF", "mxf"],
+  ["微台", "tmf"],
+  ["微台指", "tmf"],
+  ["微台期", "tmf"],
+  ["微台指期", "tmf"],
+  ["微型台指", "tmf"],
+  ["TMF", "tmf"],
+  ["大台", "txf"],
+  ["大台指", "txf"],
+  ["大台期", "txf"],
+  ["台指", "txf"],
+  ["台指期", "txf"],
+  ["TXF", "txf"],
+])
+
+export function resolveIndexAlias(raw) {
+  const norm = String(raw || "")
     .trim()
     .toUpperCase()
-    .replace(/[^A-Z0-9]/g, "")
+    .replace(/臺/g, "台")
+    .replace(/\s+/g, "")
+  return INDEX_ALIASES.get(norm) || null
+}
 
-  if (!token || token.length < 2 || token.length > 6) {
+export async function buildUnifiedQueryResponse(rawQuery, presetKey) {
+  const idxMarket = resolveIndexAlias(rawQuery)
+  if (idxMarket) {
+    return buildMXFQueryResponse(idxMarket, presetKey || "v4")
+  }
+  return buildSSFQueryResponse(rawQuery, presetKey || "v4_freq")
+}
+
+export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
+  const token = String(rawTicker || "").trim()
+
+  if (!token || token.length < 2 || token.length > 20) {
     return {
       embeds: [
         {
-          title: "⚠️ 請輸入有效的個股期貨或股票代號",
-          description: "範例：`/ssf 2345`（智邦期）、`/ssf 2330`（台積電期）、`/ssf 3037`（欣興期）、`/ssf OPF`",
+          title: "⚠️ 請輸入股票名稱、股號或期貨代碼",
+          description: "範例：`/q 台積電`、`/q 聯電`、`/q 小台`、`/q 2345`、`/q OPF`",
           color: 0xb45309,
         },
       ],
     }
+  }
+
+  // Also allow index aliases if someone types `/ssf 小台`
+  const idxMarket = resolveIndexAlias(token)
+  if (idxMarket) {
+    return buildMXFQueryResponse(idxMarket, "v4")
   }
 
   // Run ultra-fast single-ticker scan (only 1 FinMind call instead of 15+)
@@ -74,9 +115,10 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
   })
 
   const resolvedCid = scanData.resolvedCustomCids?.[0]
+  const upperTok = token.toUpperCase()
   const item =
     (resolvedCid && scanData.items.find((i) => i.cid === resolvedCid)) ||
-    scanData.items.find((i) => i.cid === token || i.stockId === token)
+    scanData.items.find((i) => i.cid === upperTok || i.stockId === upperTok)
 
   if (!item) {
     return {
@@ -85,8 +127,9 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
           title: `❌ 找不到「${token}」對應的上市個股／ETF 期貨`,
           description: [
             `目前臺灣期貨交易所共有 **${scanData.counts?.totalListedTaifex ?? 294}** 檔個股／ETF 期貨。`,
-            `• 請確認該股票有掛牌個股期貨，並輸入 4 碼股號（如 \`2345\`）或 3 碼標準期貨代碼（如 \`OPF\`）。`,
-            `• 若為小型高價股期（如小台積電 \`QFF\`），請直接查標準代碼 \`2330\` 或 \`CDF\` 並以 100 股換算口數。`,
+            `• 可直接輸入中文股名（如 \`台積電\`、\`聯電\`、\`智邦\`、\`台灣50\`）、4 碼股號（如 \`2345\`）或期貨代碼（如 \`OPF\`）。`,
+            `• 想查指數期貨可直接輸入 \`小台\`、\`微台\` 或 \`大台\`。`,
+            `• 若為小型高價股期（如小台積電 \`QFF\`），請直接查 \`台積電\` 或 \`2330\` 並以 100 股換算口數。`,
           ].join("\n"),
           url: SSF_URL,
           color: 0xc0262d,
@@ -302,7 +345,9 @@ export default {
         (async () => {
           try {
             let reply
-            if (cmdName === "ssf") {
+            if (cmdName === "q") {
+              reply = await buildUnifiedQueryResponse(opts.name)
+            } else if (cmdName === "ssf") {
               reply = await buildSSFQueryResponse(opts.code, opts.preset || "v4_freq")
             } else if (cmdName === "mxf") {
               reply = await buildMXFQueryResponse(opts.market || "mxf", opts.preset || "v4")
