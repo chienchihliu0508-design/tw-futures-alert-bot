@@ -1,0 +1,71 @@
+name: TW Futures V4 Alert Scanner (SSF + MXF)
+
+on:
+  schedule:
+    # 台灣週一～五 日盤 08:00–13:45 (UTC 00:00–05:45)：每 15 分鐘掃描個股期貨＋小台指，並於 13:15 觸發尾盤確認
+    - cron: "*/15 0-5 * * 1-5"
+    # 台灣週一～五 夜盤 15:00–次日 05:00 (UTC 07:00–21:00)：每 15 分鐘掃描小台指 15m（可在 Variables 關閉夜盤）
+    - cron: "*/15 7-21 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "執行模式（test=發送連線測試｜summary_now=立刻掃描並推播現況｜auto=一般排程判斷）"
+        required: true
+        default: "test"
+        type: choice
+        options:
+          - test
+          - summary_now
+          - auto
+
+concurrency:
+  group: tw-futures-alert-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan-and-notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore deduplication state cache
+        uses: actions/cache/restore@v4
+        with:
+          path: state/sent-cache.json
+          key: alert-dedup-v1-${{ github.run_id }}
+          restore-keys: |
+            alert-dedup-v1-
+
+      - name: Run SSF + MXF Scanner & Push Alerts
+        env:
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'auto' }}
+          # 推播密鑰（請設在 Settings → Secrets and variables → Actions → Secrets）
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 選填參數（可設在 Settings → Secrets and variables → Actions → Variables）
+          ENABLE_SSF: ${{ vars.ENABLE_SSF || 'true' }}
+          ENABLE_MXF: ${{ vars.ENABLE_MXF || 'true' }}
+          SSF_MODE: ${{ vars.SSF_MODE || 'dynamic' }}
+          SSF_PRESET: ${{ vars.SSF_PRESET || 'v4_freq' }}
+          SSF_CUSTOM_TICKERS: ${{ vars.SSF_CUSTOM_TICKERS || '' }}
+          MXF_MARKET: ${{ vars.MXF_MARKET || 'mxf' }}
+          MXF_PRESET: ${{ vars.MXF_PRESET || 'v4' }}
+          MXF_INCLUDE_NIGHT: ${{ vars.MXF_INCLUDE_NIGHT || 'true' }}
+          NOTIFY_WATCH: ${{ vars.NOTIFY_WATCH || 'true' }}
+          NOTIFY_CLOSE_SUMMARY: ${{ vars.NOTIFY_CLOSE_SUMMARY || 'true' }}
+        run: node src/run-alerts.mjs
+
+      - name: Save deduplication state cache
+        if: always() && (github.event.inputs.run_mode == '' || github.event.inputs.run_mode == 'auto')
+        uses: actions/cache/save@v4
+        with:
+          path: state/sent-cache.json
+          key: alert-dedup-v1-${{ github.run_id }}

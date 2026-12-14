@@ -1,0 +1,12 @@
+{
+  "name": "tw-futures-alert-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "台灣個股期貨日K (動態前25大+自選) ＋ 小台指 MXF 15m V4 策略 — GitHub Actions 免費雲端 Discord / Telegram 即時推播機器人",
+  "scripts": {
+    "scan": "node src/run-alerts.mjs",
+    "test-push": "RUN_MODE=test node src/run-alerts.mjs",
+    "summary-now": "RUN_MODE=summary_now node src/run-alerts.mjs"
+  }
+}
