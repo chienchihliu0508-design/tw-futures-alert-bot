@@ -1,3 +1,10 @@
+import {
+  DEFAULT_CAPITAL_NTD,
+  DEFAULT_RISK_PCT,
+  computeSSFRiskPlan,
+  inferSSFContractSpec,
+} from "./risk-sizing.mjs";
+
 const CORE_UNIVERSE = [
   { cid: "CDF", stockId: "2330", name: "\u53F0\u7A4D\u96FB\u671F", sector: "\u534A\u5C0E\u9AD4", kindId: "4", defaultShares: 2e3, miniHint: "\u9AD8\u50F9\u80A1\u53EF\u65BC\u4E0B\u65B9\u5207\u63DB\u5C0F\u578B\u53F0\u7A4D\u96FB\u671F (100\u80A1) \u7CBE\u6E96\u8A66\u7B97" },
   { cid: "DHF", stockId: "2317", name: "\u9D3B\u6D77\u671F", sector: "AI \u4F3A\u670D\u5668", kindId: "4", defaultShares: 2e3 },
@@ -88,11 +95,12 @@ function cleanContractName(raw) {
   return String(raw || "").replace(/\d{3,4}$/, "").replace(/期貨$/, "\u671F").trim();
 }
 function inferShares(name, kindId, cid) {
-  const core = CORE_BY_CID.get(cid);
-  if (core) return core.defaultShares;
-  if (kindId === "5") return 1e4;
-  if (name.includes("\u5C0F\u578B")) return 100;
-  return 2e3;
+  return inferSSFContractSpec({
+    cid,
+    name,
+    kindId,
+    coreSpec: CORE_BY_CID.get(cid) || null,
+  }).shares;
 }
 async function fetchWithRetry(url, init, retries = 1) {
   let lastErr;
@@ -129,8 +137,8 @@ async function fetchTaifexLiveSSFMap() {
     const json = await res.json();
     return (json?.RtData?.QuoteList ?? []).map((q) => ({ ...q, _kindId: kindId }));
   };
-  const [list4, list5] = await Promise.all([fetchKind("4"), fetchKind("5")]);
-  const all = [...list4, ...list5];
+  const [list4, list5, list8] = await Promise.all([fetchKind("4"), fetchKind("5"), fetchKind("8")]);
+  const all = [...list4, ...list5, ...list8];
   const spotByCid = /* @__PURE__ */ new Map();
   const frontByCid = /* @__PURE__ */ new Map();
   const cidsByStockId = /* @__PURE__ */ new Map();
@@ -153,9 +161,25 @@ async function fetchTaifexLiveSSFMap() {
   for (const [cid, q] of frontByCid.entries()) {
     const stockId = String(q.SpotID || "").trim();
     const vol = Math.round(parseNum(q.CTotalVolume) || 0);
-    const kindId = q._kindId === "5" ? "5" : "4";
+    const kindId = q._kindId === "5" ? "5" : q._kindId === "8" ? "8" : "4";
     const name = CORE_BY_CID.get(cid)?.name || cleanContractName(q.DispCName || cid);
-    directory.push({ cid, stockId, name, vol, kindId });
+    const spec = inferSSFContractSpec({
+      cid,
+      name,
+      kindId,
+      coreSpec: CORE_BY_CID.get(cid) || null,
+    });
+    directory.push({
+      cid,
+      stockId,
+      name,
+      vol,
+      kindId,
+      defaultShares: spec.shares,
+      contractType: spec.contractType,
+      officialRegistryVerified: spec.officialRegistryVerified,
+      registryVerified: spec.registryVerified,
+    });
   }
   directory.sort((a, b) => b.vol - a.vol);
   for (const d of directory) {
@@ -165,6 +189,61 @@ async function fetchTaifexLiveSSFMap() {
     cidsByStockId.set(d.stockId, arr);
   }
   return { spotByCid, frontByCid, cidsByStockId, directory };
+}
+function applyPanamaRolloverAdjustment(dateContractMap) {
+  const dates = Array.from(dateContractMap.keys()).sort((a, b) => a.localeCompare(b));
+  const bars = [];
+  let prevContract = null;
+  let prevDominant = null;
+  let rolloverCount = 0;
+
+  for (const dt of dates) {
+    const cmap = dateContractMap.get(dt);
+    if (!cmap || cmap.size === 0) continue;
+    let bestC = null;
+    let bestBar = null;
+    for (const [cdate, bar] of cmap.entries()) {
+      if (!bestBar || bar.volume > bestBar.volume || (bar.volume === bestBar.volume && cdate.localeCompare(bestC) < 0)) {
+        bestC = cdate;
+        bestBar = bar;
+      }
+    }
+    if (!bestBar) continue;
+
+    if (prevContract && bestC !== prevContract && prevDominant) {
+      const prevDayMap = dateContractMap.get(prevDominant.date);
+      const prevSameDayNew = prevDayMap?.get(bestC);
+      let gap = null;
+      if (prevSameDayNew && Number.isFinite(prevSameDayNew.close) && prevSameDayNew.close > 0) {
+        gap = prevSameDayNew.close - prevDominant.close;
+      } else if (Number.isFinite(bestBar.open) && prevDominant.close > 0) {
+        const cand = bestBar.open - prevDominant.close;
+        if (Math.abs(cand) / prevDominant.close < 0.25) gap = cand;
+      }
+      if (gap !== null && Math.abs(gap) > 0 && Math.abs(gap) / prevDominant.close < 0.25) {
+        for (const b of bars) {
+          b.open += gap;
+          b.high += gap;
+          b.low += gap;
+          b.close += gap;
+        }
+        rolloverCount += 1;
+      }
+    }
+
+    bars.push({
+      date: dt,
+      contractDate: bestC,
+      open: bestBar.open,
+      high: bestBar.high,
+      low: bestBar.low,
+      close: bestBar.close,
+      volume: bestBar.volume,
+    });
+    prevContract = bestC;
+    prevDominant = { date: dt, close: bestBar.close };
+  }
+  return { bars, rolloverCount };
 }
 async function fetchFinMindDaily(cid) {
   const cached = histCache.get(cid);
@@ -180,7 +259,7 @@ async function fetchFinMindDaily(cid) {
   if (json?.status !== 200 || !Array.isArray(json?.data)) {
     throw new Error(`FinMind ${cid}: ${json?.msg || "empty"}`);
   }
-  const bestByDate = /* @__PURE__ */ new Map();
+  const dateContractMap = /* @__PURE__ */ new Map();
   for (const row of json.data) {
     if (row.trading_session !== "position") continue;
     const cdate = String(row.contract_date || "");
@@ -192,12 +271,19 @@ async function fetchFinMindDaily(cid) {
     const v = parseNum(row.volume) || 0;
     if (!Number.isFinite(o) || !Number.isFinite(c) || o <= 0 || c <= 0) continue;
     const dt = String(row.date);
-    const prev = bestByDate.get(dt);
-    if (!prev || v > prev.volume) {
-      bestByDate.set(dt, { date: dt, open: o, high: h, low: l, close: c, volume: v });
+    let cmap = dateContractMap.get(dt);
+    if (!cmap) {
+      cmap = /* @__PURE__ */ new Map();
+      dateContractMap.set(dt, cmap);
     }
+    cmap.set(cdate, { date: dt, contractDate: cdate, open: o, high: h, low: l, close: c, volume: v });
   }
-  const bars = Array.from(bestByDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  const { bars, rolloverCount } = applyPanamaRolloverAdjustment(dateContractMap);
+  Object.defineProperty(bars, "rolloverCount", {
+    value: rolloverCount,
+    enumerable: false,
+    configurable: true,
+  });
   if (bars.length > 0) {
     histCache.set(cid, { ts: Date.now(), bars });
   }
@@ -223,7 +309,7 @@ function mergeLiveTodayBar(bars, liveQ) {
   }
   return out;
 }
-function analyzeSSF(def, bars, liveQ, spotQ, preset) {
+function analyzeSSF(def, bars, liveQ, spotQ, preset, riskOpts = {}, rolloverCount = 0) {
   const n = bars.length;
   const atr14 = new Array(n).fill(NaN);
   const atrSma40 = new Array(n).fill(NaN);
@@ -445,13 +531,38 @@ function analyzeSSF(def, bars, liveQ, spotQ, preset) {
       signal: signalMap.get(i) ?? null
     });
   }
+  const spec = inferSSFContractSpec({
+    cid: def.cid,
+    name: def.name,
+    kindId: def.kindId,
+    coreSpec: CORE_BY_CID.get(def.cid) || null,
+  });
+  const resolvedVerified =
+    def.officialRegistryVerified === false || def.registryVerified === false
+      ? false
+      : def.officialRegistryVerified ?? def.registryVerified ?? spec.officialRegistryVerified;
+  const resolvedShares = resolvedVerified ? (def.defaultShares ?? spec.shares) : null;
+  const riskPlan = computeSSFRiskPlan({
+    entryPrice: latest.tradePlan.entryPrice,
+    stopDist: latest.tradePlan.stopDist,
+    shares: resolvedShares,
+    spreadPct,
+    officialRegistryVerified: resolvedVerified,
+    registryVerified: resolvedVerified,
+    ...riskOpts,
+  });
   return {
     cid: def.cid,
     contractCode: liveQ?.SymbolID ?? def.cid,
     stockId: def.stockId,
     name: def.name,
     sector: def.sector,
-    defaultShares: def.defaultShares,
+    contractType: def.contractType || spec.contractType,
+    defaultShares: resolvedShares,
+    officialRegistryVerified: resolvedVerified,
+    registryVerified: resolvedVerified,
+    riskPlan,
+    rolloverCount,
     miniHint: def.miniHint ?? null,
     isCustom: Boolean(def.isCustom),
     dynamicRank: def.isDynamicRank ?? null,
@@ -479,12 +590,26 @@ function analyzeSSF(def, bars, liveQ, spotQ, preset) {
     warmupBars: n
   };
 }
-async function runSSFScan(opts) {
+async function runSSFScan(opts = {}) {
   const presetKey = (opts.presetKey || "v4_freq").toLowerCase();
   const preset = PRESETS[presetKey] ?? PRESETS.v4_freq;
   const rawMode = (opts.mode || "dynamic").toLowerCase();
   const mode = rawMode === "custom_only" ? "custom_only" : rawMode === "core" ? "core" : "dynamic";
   const rawCustom = opts.rawCustom || "";
+  const envCap = Number(globalThis.process?.env?.ACCOUNT_CAPITAL_NTD);
+  const envRisk = Number(globalThis.process?.env?.RISK_PER_TRADE_PCT);
+  const riskOpts = {
+    capitalNtd: Number.isFinite(Number(opts.capitalNtd)) && Number(opts.capitalNtd) > 0
+      ? Number(opts.capitalNtd)
+      : Number.isFinite(envCap) && envCap > 0
+        ? envCap
+        : DEFAULT_CAPITAL_NTD,
+    riskPct: Number.isFinite(Number(opts.riskPct)) && Number(opts.riskPct) > 0
+      ? Number(opts.riskPct)
+      : Number.isFinite(envRisk) && envRisk > 0
+        ? envRisk
+        : DEFAULT_RISK_PCT,
+  };
   const clock = taipeiNow();
   const { spotByCid, frontByCid, cidsByStockId, directory } = await fetchTaifexLiveSSFMap();
   const targetMap = /* @__PURE__ */ new Map();
@@ -496,25 +621,29 @@ async function runSSFScan(opts) {
       if (targetMap.size >= 25) break;
       rank += 1;
       const core = CORE_BY_CID.get(d.cid);
+      const spec = inferSSFContractSpec({ cid: d.cid, name: d.name, kindId: d.kindId, coreSpec: core || null });
       targetMap.set(d.cid, {
         cid: d.cid,
         stockId: d.stockId || core?.stockId || "",
         name: core?.name || d.name,
-        sector: core?.sector || (d.kindId === "5" ? "ETF \u671F\u8CA8" : "\u71B1\u9580\u80A1\u671F"),
+        sector: core?.sector || (d.kindId === "5" ? "ETF \u671F\u8CA8" : d.kindId === "8" ? "\u5C0F\u578B\u80A1\u671F" : "\u71B1\u9580\u80A1\u671F"),
         kindId: d.kindId,
-        defaultShares: inferShares(d.name, d.kindId, d.cid),
+        contractType: spec.contractType,
+        defaultShares: spec.shares,
+        officialRegistryVerified: spec.officialRegistryVerified,
+        registryVerified: spec.registryVerified,
         miniHint: core?.miniHint,
         isDynamicRank: rank
       });
     }
     if (targetMap.size < 15) {
       for (const c of CORE_UNIVERSE) {
-        if (!targetMap.has(c.cid)) targetMap.set(c.cid, { ...c });
+        if (!targetMap.has(c.cid)) targetMap.set(c.cid, { ...c, officialRegistryVerified: true, registryVerified: true });
       }
     }
   } else if (mode === "core") {
     for (const c of CORE_UNIVERSE) {
-      targetMap.set(c.cid, { ...c });
+      targetMap.set(c.cid, { ...c, officialRegistryVerified: true, registryVerified: true });
     }
   }
   const normZh = (s) =>
@@ -544,7 +673,7 @@ async function runSSFScan(opts) {
     } else if (tok.length === 2 && frontByCid.has(`${tok}F`)) {
       matchedCid = `${tok}F`;
     } else {
-      // Match by Chinese / ETF contract name across all 294 TAIFEX listed contracts (exact > prefix > contains; directory is already sorted by volume desc)
+      // Match by Chinese / ETF / mini contract name across all TAIFEX listed contracts
       const qNorm = normZh(rawTok);
       if (qNorm.length >= 2) {
         let exact = null;
@@ -573,16 +702,20 @@ async function runSSFScan(opts) {
       existing.isCustom = true;
     } else {
       const q = frontByCid.get(matchedCid);
-      const kindId = q?._kindId === "5" ? "5" : "4";
+      const kindId = q?._kindId === "5" ? "5" : q?._kindId === "8" ? "8" : "4";
       const core = CORE_BY_CID.get(matchedCid);
       const name = core?.name || cleanContractName(q?.DispCName || matchedCid);
+      const spec = inferSSFContractSpec({ cid: matchedCid, name, kindId, coreSpec: core || null });
       targetMap.set(matchedCid, {
         cid: matchedCid,
         stockId: String(q?.SpotID || core?.stockId || ""),
         name,
-        sector: core?.sector || (kindId === "5" ? "\u81EA\u9078 ETF\u671F" : "\u81EA\u9078\u80A1\u671F"),
+        sector: core?.sector || (kindId === "5" ? "\u81EA\u9078 ETF\u671F" : kindId === "8" ? "\u81EA\u9078\u5C0F\u578B\u80A1\u671F" : "\u81EA\u9078\u80A1\u671F"),
         kindId,
-        defaultShares: inferShares(name, kindId, matchedCid),
+        contractType: spec.contractType,
+        defaultShares: spec.shares,
+        officialRegistryVerified: spec.officialRegistryVerified,
+        registryVerified: spec.registryVerified,
         miniHint: core?.miniHint,
         isCustom: true
       });
@@ -601,10 +734,11 @@ async function runSSFScan(opts) {
             errors.push(`${def.name}(${def.cid}): \u6B77\u53F2\u65E5K\u4E0D\u8DB3 (${hist.length}\u65E5)`);
             return null;
           }
+          const rolloverCount = hist.rolloverCount ?? 0;
           const liveQ = frontByCid.get(def.cid);
           const spotQ = spotByCid.get(def.cid);
           const merged = mergeLiveTodayBar(hist, liveQ);
-          return analyzeSSF(def, merged, liveQ, spotQ, preset);
+          return analyzeSSF(def, merged, liveQ, spotQ, preset, riskOpts, rolloverCount);
         } catch (e) {
           errors.push(`${def.name}(${def.cid}): ${e?.message || "fetch error"}`);
           return null;
@@ -629,13 +763,15 @@ async function runSSFScan(opts) {
     triggeredShort: items.filter((i) => i.verdict === "SHORT_SIGNAL").length,
     compressedWatch: items.filter((i) => i.verdict === "COMPRESSED_WATCH").length,
     pass: items.filter((i) => i.verdict === "PASS").length,
-    customCount: items.filter((i) => i.isCustom).length
+    customCount: items.filter((i) => i.isCustom).length,
+    riskLockedCount: items.filter((i) => i.riskPlan?.riskLocked).length
   };
   const catalog = directory.map((d) => ({
     cid: d.cid,
     stockId: d.stockId,
     name: d.name,
-    vol: d.vol
+    vol: d.vol,
+    kindId: d.kindId
   }));
   return {
     ok: true,
@@ -689,7 +825,10 @@ const config = {
   method: ["GET"]
 };
 export {
+  analyzeSSF,
+  applyPanamaRolloverAdjustment,
   config,
   stdin_default as default,
+  inferSSFContractSpec,
   runSSFScan
 };

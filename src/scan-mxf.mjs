@@ -1,3 +1,9 @@
+import {
+  DEFAULT_CAPITAL_NTD,
+  DEFAULT_RISK_PCT,
+  computeMXFRiskPlan,
+} from "./risk-sizing.mjs";
+
 const PRESETS = {
   v4: {
     id: "v4",
@@ -335,7 +341,7 @@ function computeIndicatorsAndScan(bars, preset, marketType) {
     const shortSignal = sessionOk && isCompressed && breakoutShort && dirShortAllowed && strShort >= preset.closeStrMin && volOk && rangeOk;
     const activeDir = longSignal ? "long" : shortSignal ? "short" : breakoutLong ? "long" : breakoutShort ? "short" : trendDir;
     const candStop = activeDir === "long" ? Math.max(Number.isFinite(ll) ? ll : b.low, b.close - preset.stopAtrMult * atr) : Math.min(Number.isFinite(hh) ? hh : b.high, b.close + preset.stopAtrMult * atr);
-    const stopDist = Math.abs(b.close - candStop);
+    const stopDist = Math.max(1, Math.abs(b.close - candStop));
     return {
       index: i,
       bar: b,
@@ -509,13 +515,35 @@ function computeIndicatorsAndScan(bars, preset, marketType) {
 function round2(v) {
   return Number.isFinite(v) ? Math.round(v * 100) / 100 : null;
 }
-async function runMXFScan(opts) {
+async function runMXFScan(opts = {}) {
   const market = (opts.market || "mxf").toLowerCase();
   const presetKey = (opts.presetKey || "v4").toLowerCase();
   const preset = PRESETS[presetKey] ?? PRESETS.v4;
+  const envCap = Number(globalThis.process?.env?.ACCOUNT_CAPITAL_NTD);
+  const envRisk = Number(globalThis.process?.env?.RISK_PER_TRADE_PCT);
+  const capitalNtd = Number.isFinite(Number(opts.capitalNtd)) && Number(opts.capitalNtd) > 0
+    ? Number(opts.capitalNtd)
+    : Number.isFinite(envCap) && envCap > 0
+      ? envCap
+      : DEFAULT_CAPITAL_NTD;
+  const riskPct = Number.isFinite(Number(opts.riskPct)) && Number(opts.riskPct) > 0
+    ? Number(opts.riskPct)
+    : Number.isFinite(envRisk) && envRisk > 0
+      ? envRisk
+      : DEFAULT_RISK_PCT;
   const clock = getMarketClockStatus();
   const data = await loadMarketData(market);
   const scan = computeIndicatorsAndScan(data.bars, preset, data.marketType);
+  const riskPlan = scan.tradePlan
+    ? computeMXFRiskPlan({
+        entryPrice: scan.tradePlan.entryPrice,
+        stopDist: scan.tradePlan.stopDist,
+        pointValue: data.pointValue,
+        capitalNtd,
+        riskPct,
+      })
+    : null;
+  scan.riskPlan = riskPlan;
   const lastClose = scan.latestBar?.close ?? data.liveQuote.lastPrice;
   const ema50Val = scan.latestIndicators?.ema50 ?? lastClose;
   const ema50DiffPct = ema50Val ? Number(((lastClose - ema50Val) / ema50Val * 100).toFixed(2)) : 0;
@@ -536,6 +564,7 @@ async function runMXFScan(opts) {
     preset,
     liveQuote: data.liveQuote,
     sessionStats: data.sessionStats,
+    riskPlan,
     dailyBrief: {
       trendBias: lastClose >= ema50Val ? "\u504F\u591A\u683C\u5C40 (Close > EMA50)" : "\u504F\u7A7A\u683C\u5C40 (Close < EMA50)",
       ema50DiffPct,

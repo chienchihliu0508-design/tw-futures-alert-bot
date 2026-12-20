@@ -8,6 +8,15 @@ import {
   buildSSFCloseSummaryPayload,
   buildSSFWatchPayload,
 } from "../src/formatters.mjs"
+import {
+  DEFAULT_CAPITAL_NTD,
+  DEFAULT_RISK_PCT,
+  computeMXFRiskPlan,
+  enrichSSFItemWithRisk,
+  isActionableSSFBreakout,
+} from "../src/risk-sizing.mjs"
+import { runSSFScan } from "../src/scan-ssf.mjs"
+import { runMXFScan } from "../src/scan-mxf.mjs"
 
 const SSF_URL = "https://tw-ssf-scanner.netlify.app"
 const MXF_URL = "https://tw-mxf-scanner.netlify.app"
@@ -152,15 +161,106 @@ async function fetchJsonWithTimeout(url, timeoutMs = 20000) {
   }
 }
 
-export async function buildUnifiedQueryResponse(rawQuery, presetKey) {
-  const idxMarket = resolveIndexAlias(rawQuery)
-  if (idxMarket) {
-    return buildMXFQueryResponse(idxMarket, presetKey || "v4")
+function readRiskOpts(env = {}) {
+  const cap = Number(env?.ACCOUNT_CAPITAL_NTD)
+  const rp = Number(env?.RISK_PER_TRADE_PCT)
+  return {
+    capitalNtd: Number.isFinite(cap) && cap > 0 ? cap : DEFAULT_CAPITAL_NTD,
+    riskPct: Number.isFinite(rp) && rp > 0 ? rp : DEFAULT_RISK_PCT,
   }
-  return buildSSFQueryResponse(rawQuery, presetKey || "v4_freq")
 }
 
-export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
+function fmtRiskField(rp) {
+  if (!rp) return "—"
+  if (rp.riskLocked) {
+    const costPart = rp.riskPerContractNtd != null ? `單口風險 NT$${rp.riskPerContractNtd.toLocaleString()}｜` : ""
+    return `🔒 ${costPart}${rp.lockReason || "鎖定 0 口"}`
+  }
+  return `單口含費稅滑價 **NT$${rp.riskPerContractNtd.toLocaleString()}** (費${rp.roundtripFeeNtd}/稅${rp.roundtripTaxNtd}/滑${rp.estSlippageNtd})｜預算 NT$${rp.riskBudgetNtd.toLocaleString()} → 可下 **${rp.maxContracts} 口**`
+}
+
+export async function fetchSSFWithFallback(env = {}, { mode = "dynamic", presetKey = "v4_freq", rawCustom = "", capitalNtd, riskPct } = {}) {
+  const riskOpts = {
+    capitalNtd: capitalNtd ?? readRiskOpts(env).capitalNtd,
+    riskPct: riskPct ?? readRiskOpts(env).riskPct,
+  }
+  const base = String(env?.SSF_API_BASE || SSF_URL).replace(/\/$/, "")
+  const apiUrl = `${base}/api/scan-ssf?mode=${encodeURIComponent(mode)}&preset=${encodeURIComponent(presetKey)}${rawCustom ? `&custom=${encodeURIComponent(rawCustom)}` : ""}`
+  let upstreamErr = null
+  try {
+    const res = await fetchJsonWithTimeout(apiUrl, 15000)
+    if (res?.ok) {
+      return {
+        ...res,
+        items: (res.items || []).map((it) => enrichSSFItemWithRisk(it, riskOpts)),
+      }
+    }
+    upstreamErr = res?.error === "usage_exceeded" ? "Netlify usage_exceeded 配額已滿" : (res?.error || "上游未回傳 ok")
+  } catch (err) {
+    upstreamErr = err?.message || String(err)
+  }
+  console.warn(`[worker] SSF upstream failed (${upstreamErr}), falling back to direct scanSSFScan`)
+  try {
+    const fallback = await runSSFScan({ mode, presetKey, rawCustom, ...riskOpts })
+    return {
+      ...fallback,
+      sourceMode: "direct_fallback",
+      upstreamWarning: upstreamErr,
+      items: (fallback.items || []).map((it) => enrichSSFItemWithRisk(it, riskOpts)),
+    }
+  } catch (fbErr) {
+    throw new Error(`上游 Netlify 異常（${upstreamErr}）；直接連線期交所備援失敗（${fbErr?.message || fbErr}）`)
+  }
+}
+
+export async function fetchMXFWithFallback(env = {}, { market = "mxf", presetKey = "v4", capitalNtd, riskPct } = {}) {
+  const riskOpts = {
+    capitalNtd: capitalNtd ?? readRiskOpts(env).capitalNtd,
+    riskPct: riskPct ?? readRiskOpts(env).riskPct,
+  }
+  const base = String(env?.MXF_API_BASE || MXF_URL).replace(/\/$/, "")
+  const apiUrl = `${base}/api/scan?market=${encodeURIComponent(market)}&preset=${encodeURIComponent(presetKey)}`
+  let upstreamErr = null
+  try {
+    const data = await fetchJsonWithTimeout(apiUrl, 15000)
+    if (data?.ok) {
+      const scan = data.scan || {}
+      const rp = scan.riskPlan || data.riskPlan || (scan.tradePlan
+        ? computeMXFRiskPlan({
+            entryPrice: scan.tradePlan.entryPrice,
+            stopDist: scan.tradePlan.stopDist,
+            pointValue: data.market?.pointValue ?? (market === "tmf" ? 10 : market === "txf" ? 200 : 50),
+            ...riskOpts,
+          })
+        : null)
+      return { ...data, riskPlan: rp, scan: { ...scan, riskPlan: rp } }
+    }
+    upstreamErr = data?.error === "usage_exceeded" ? "Netlify usage_exceeded 配額已滿" : (data?.error || "上游未回傳 ok")
+  } catch (err) {
+    upstreamErr = err?.message || String(err)
+  }
+  console.warn(`[worker] MXF upstream failed (${upstreamErr}), falling back to direct runMXFScan`)
+  try {
+    const fallback = await runMXFScan({ market, presetKey, ...riskOpts })
+    return {
+      ...fallback,
+      sourceMode: "direct_fallback",
+      upstreamWarning: upstreamErr,
+    }
+  } catch (fbErr) {
+    throw new Error(`上游 Netlify 異常（${upstreamErr}）；直接連線期交所備援失敗（${fbErr?.message || fbErr}）`)
+  }
+}
+
+export async function buildUnifiedQueryResponse(rawQuery, presetKey, env = {}) {
+  const idxMarket = resolveIndexAlias(rawQuery)
+  if (idxMarket) {
+    return buildMXFQueryResponse(idxMarket, presetKey || "v4", env)
+  }
+  return buildSSFQueryResponse(rawQuery, presetKey || "v4_freq", env)
+}
+
+export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq", env = {}) {
   const token = String(rawTicker || "").trim()
 
   if (!token || token.length < 2 || token.length > 20) {
@@ -168,7 +268,7 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
       embeds: [
         {
           title: "⚠️ 請輸入股票名稱、股號或期貨代碼",
-          description: "範例：`/q 台積電`、`/q 聯電`、`/q 小台`、`/q 2345`、`/q OPF`",
+          description: "範例：`/q 台積電`、`/q 小型台積電`、`/q QFF`、`/q 小台`、`/q 2345`",
           color: 0xb45309,
         },
       ],
@@ -177,7 +277,7 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
 
   const idxMarket = resolveIndexAlias(token)
   if (idxMarket) {
-    return buildMXFQueryResponse(idxMarket, "v4")
+    return buildMXFQueryResponse(idxMarket, "v4", env)
   }
 
   const localMatch = resolveSSFFromCatalog(token)
@@ -189,8 +289,8 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
         {
           title: `❌ 找不到「${token}」對應的上市個股／ETF 期貨`,
           description: [
-            `目前臺灣期貨交易所共有 **${SSF_CATALOG.length}** 檔個股／ETF 期貨。`,
-            `• 可直接輸入中文股名（如 \`台積電\`、\`聯電\`、\`智邦\`、\`台灣50\`）、4 碼股號（如 \`2345\`）或期貨代碼（如 \`OPF\`）。`,
+            `目前臺灣期貨交易所共有 **${SSF_CATALOG.length}** 檔個股／ETF／小型股期。`,
+            `• 可直接輸入中文股名（如 \`台積電\`、\`小型台積電\`、\`智邦\`、\`台灣50\`）、4 碼股號（如 \`2345\`）或期貨代碼（如 \`QFF\`、\`OPF\`）。`,
             `• 想查指數期貨可直接輸入 \`小台\`、\`微台\` 或 \`大台\`。`,
           ].join("\n"),
           url: SSF_URL,
@@ -200,8 +300,11 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
     }
   }
 
-  const apiUrl = `${SSF_URL}/api/scan-ssf?mode=core&preset=${encodeURIComponent(presetKey)}&custom=${encodeURIComponent(queryCode)}`
-  const scanData = await fetchJsonWithTimeout(apiUrl, 20000)
+  const scanData = await fetchSSFWithFallback(env, {
+    mode: "core",
+    presetKey,
+    rawCustom: queryCode,
+  })
 
   if (!scanData?.ok) {
     throw new Error(scanData?.error || "無法取得個股期貨即時掃描資料")
@@ -218,9 +321,8 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
         {
           title: `❌ 找不到「${token}」對應的上市個股／ETF 期貨`,
           description: [
-            `目前臺灣期貨交易所共有 **${scanData.counts?.totalListedTaifex ?? SSF_CATALOG.length}** 檔個股／ETF 期貨。`,
-            `• 可直接輸入中文股名（如 \`台積電\`、\`聯電\`、\`智邦\`、\`台灣50\`）、4 碼股號（如 \`2345\`）或期貨代碼（如 \`OPF\`）。`,
-            `• 若為小型高價股期（如小台積電 \`QFF\`），請直接查 \`台積電\` 或 \`2330\` 並以 100 股換算口數。`,
+            `目前臺灣期貨交易所共有 **${scanData.counts?.totalListedTaifex ?? SSF_CATALOG.length}** 檔個股／ETF／小型股期。`,
+            `• 可直接輸入中文股名（如 \`台積電\`、\`小型台積電\`、\`智邦\`、\`台灣50\`）、4 碼股號（如 \`2345\`）或期貨代碼（如 \`QFF\`、\`OPF\`）。`,
           ].join("\n"),
           url: SSF_URL,
           color: 0xc0262d,
@@ -295,24 +397,28 @@ export async function buildSSFQueryResponse(rawTicker, presetKey = "v4_freq") {
             inline: false,
           },
           {
+            name: "風控口數試算（含費稅滑價）",
+            value: fmtRiskField(item.riskPlan),
+            inline: false,
+          },
+          {
             name: "流動性與滑價評估",
             value: liqNote,
             inline: false,
           },
         ],
-        footer: { text: `${scanData.preset?.name || "V4"} · ${scanData.scannedAt}` },
+        footer: { text: `${scanData.preset?.name || "V4"} · ${scanData.scannedAt}${scanData.sourceMode === "direct_fallback" ? " · 直連備援" : ""}` },
       },
     ],
   }
 }
 
-export async function buildMXFQueryResponse(market = "mxf", presetKey = "v4") {
+export async function buildMXFQueryResponse(market = "mxf", presetKey = "v4", env = {}) {
   const mkt = ["mxf", "tmf", "txf"].includes(String(market).toLowerCase())
     ? String(market).toLowerCase()
     : "mxf"
 
-  const apiUrl = `${MXF_URL}/api/scan?market=${encodeURIComponent(mkt)}&preset=${encodeURIComponent(presetKey)}`
-  const data = await fetchJsonWithTimeout(apiUrl, 15000)
+  const data = await fetchMXFWithFallback(env, { market: mkt, presetKey })
 
   if (!data?.ok) {
     throw new Error(data?.error || "無法取得小台指即時掃描資料")
@@ -322,6 +428,7 @@ export async function buildMXFQueryResponse(market = "mxf", presetKey = "v4") {
   const tp = scan.tradePlan || {}
   const ind = scan.latestIndicators || {}
   const brief = data.dailyBrief || {}
+  const rp = scan.riskPlan || data.riskPlan || null
 
   const color =
     scan.verdict === "LONG_SIGNAL"
@@ -376,8 +483,13 @@ export async function buildMXFQueryResponse(market = "mxf", presetKey = "v4") {
             value: exitLines,
             inline: false,
           },
+          {
+            name: "風控口數試算（含費稅滑價）",
+            value: fmtRiskField(rp),
+            inline: false,
+          },
         ],
-        footer: { text: `${data.preset?.name || "V4"} · ${data.scannedAt}` },
+        footer: { text: `${data.preset?.name || "V4"} · ${data.scannedAt}${data.sourceMode === "direct_fallback" ? " · 直連備援" : ""}` },
       },
     ],
   }
@@ -483,6 +595,7 @@ export async function runScheduledScan(env, nowMs = Date.now()) {
     mxfIncludeNight: envBool(env.MXF_INCLUDE_NIGHT, true),
     notifyWatch: envBool(env.NOTIFY_WATCH, true),
     notifyCloseSummary: envBool(env.NOTIFY_CLOSE_SUMMARY, true),
+    allowLockedAlerts: envBool(env.ALLOW_LOCKED_ALERTS, false),
   }
 
   const sentKeys = await loadDedup(env)
@@ -500,8 +613,11 @@ export async function runScheduledScan(env, nowMs = Date.now()) {
   // A. SSF Daily Swing Scan (Mon-Fri 08:55-13:35 TPE)
   if (cfg.enableSSF && isSSFMarketWindow(clock)) {
     try {
-      const apiUrl = `${SSF_URL}/api/scan-ssf?mode=${encodeURIComponent(cfg.ssfMode)}&preset=${encodeURIComponent(cfg.ssfPreset)}${cfg.ssfCustom ? `&custom=${encodeURIComponent(cfg.ssfCustom)}` : ""}`
-      const ssfData = await fetchJsonWithTimeout(apiUrl, 22000)
+      const ssfData = await fetchSSFWithFallback(env, {
+        mode: cfg.ssfMode,
+        presetKey: cfg.ssfPreset,
+        rawCustom: cfg.ssfCustom,
+      })
       if (ssfData?.ok) {
         const items = ssfData.items || []
         if (isCloseConfirm && cfg.notifyCloseSummary) {
@@ -521,11 +637,16 @@ export async function runScheduledScan(env, nowMs = Date.now()) {
             }
           }
         } else {
-          const newBreakouts = items.filter(
+          const rawBreakouts = items.filter(
             (it) =>
               (it.verdict === "LONG_SIGNAL" || it.verdict === "SHORT_SIGNAL") &&
               !sentKeys[`SSF|${clock.dateStr}|${it.cid}|${it.verdict}`]
           )
+          const suppressed = rawBreakouts.filter((it) => !isActionableSSFBreakout(it, { allowLocked: cfg.allowLockedAlerts }))
+          if (suppressed.length > 0) {
+            notes.push(`SSF 鎖定/略過 ${suppressed.length} 檔: ${suppressed.map((it) => it.cid).join(",")}`)
+          }
+          const newBreakouts = rawBreakouts.filter((it) => isActionableSSFBreakout(it, { allowLocked: cfg.allowLockedAlerts }))
           if (newBreakouts.length > 0) {
             const payload = buildSSFBreakoutPayload(newBreakouts, clock.iso, ssfData.preset?.name || "V4")
             const res = await dispatchAlerts(creds, payload, "台股個股期貨 V4 掃描機器人")
@@ -568,8 +689,10 @@ export async function runScheduledScan(env, nowMs = Date.now()) {
   const mxfSess = isMXFMarketWindow(clock, cfg.mxfIncludeNight)
   if (cfg.enableMXF && mxfSess.active) {
     try {
-      const apiUrl = `${MXF_URL}/api/scan?market=${encodeURIComponent(cfg.mxfMarket)}&preset=${encodeURIComponent(cfg.mxfPreset)}`
-      const mxfData = await fetchJsonWithTimeout(apiUrl, 15000)
+      const mxfData = await fetchMXFWithFallback(env, {
+        market: cfg.mxfMarket,
+        presetKey: cfg.mxfPreset,
+      })
       if (mxfData?.ok) {
         const scan = mxfData.scan || {}
         if (isCloseConfirm && cfg.notifyCloseSummary) {
@@ -586,20 +709,24 @@ export async function runScheduledScan(env, nowMs = Date.now()) {
         }
 
         if (scan.verdict === "LONG_SIGNAL" || scan.verdict === "SHORT_SIGNAL") {
-          const barLabel = scan.latestBar?.label || `${clock.dateStr} ${clock.hmStr}`
-          const sigKey = `MXF|${barLabel}|${scan.verdict}`
-          if (!sentKeys[sigKey]) {
-            const payload = buildMXFSignalPayload(
-              mxfData,
-              mxfSess.session === "night"
-                ? "🚨 【夜盤 15m 起爆訊號】小台指 V4"
-                : "🚨 【日盤 15m 起爆訊號】小台指 V4"
-            )
-            const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
-            if (res.anySuccess) {
-              sentCount += 1
-              sentKeys[sigKey] = nowIso
-              notes.push(`MXF 推播 ${scan.verdict}`)
+          if (!cfg.allowLockedAlerts && scan.riskPlan?.riskLocked) {
+            notes.push(`MXF 風控鎖定 0 口略過 (${cfg.mxfMarket})`)
+          } else {
+            const barLabel = scan.latestBar?.label || `${clock.dateStr} ${clock.hmStr}`
+            const sigKey = `MXF|${barLabel}|${scan.verdict}`
+            if (!sentKeys[sigKey]) {
+              const payload = buildMXFSignalPayload(
+                mxfData,
+                mxfSess.session === "night"
+                  ? "🚨 【夜盤 15m 起爆訊號】小台指 V4"
+                  : "🚨 【日盤 15m 起爆訊號】小台指 V4"
+              )
+              const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
+              if (res.anySuccess) {
+                sentCount += 1
+                sentKeys[sigKey] = nowIso
+                notes.push(`MXF 推播 ${scan.verdict}`)
+              }
             }
           }
         } else if (scan.verdict === "COMPRESSED_WATCH" && cfg.notifyWatch) {
@@ -691,11 +818,11 @@ export default {
           try {
             let reply
             if (cmdName === "q") {
-              reply = await buildUnifiedQueryResponse(opts.name)
+              reply = await buildUnifiedQueryResponse(opts.name, undefined, env)
             } else if (cmdName === "ssf") {
-              reply = await buildSSFQueryResponse(opts.code, opts.preset || "v4_freq")
+              reply = await buildSSFQueryResponse(opts.code, opts.preset || "v4_freq", env)
             } else if (cmdName === "mxf") {
-              reply = await buildMXFQueryResponse(opts.market || "mxf", opts.preset || "v4")
+              reply = await buildMXFQueryResponse(opts.market || "mxf", opts.preset || "v4", env)
             } else {
               reply = { content: `不支援的指令：/${cmdName}` }
             }

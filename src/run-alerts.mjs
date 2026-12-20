@@ -16,6 +16,11 @@ import {
 } from "./formatters.mjs"
 import { runSSFScan } from "./scan-ssf.mjs"
 import { runMXFScan } from "./scan-mxf.mjs"
+import {
+  DEFAULT_CAPITAL_NTD,
+  DEFAULT_RISK_PCT,
+  isActionableSSFBreakout,
+} from "./risk-sizing.mjs"
 
 const STATE_FILE = path.resolve(process.cwd(), "state/sent-cache.json")
 
@@ -23,6 +28,11 @@ function envBool(name, fallback) {
   const raw = process.env[name]
   if (raw == null || raw.trim() === "") return fallback
   return !["0", "false", "no", "off"].includes(raw.trim().toLowerCase())
+}
+
+function envPositiveNum(name, fallback) {
+  const n = Number(process.env[name])
+  return Number.isFinite(n) && n > 0 ? n : fallback
 }
 
 function loadDedupState() {
@@ -86,6 +96,9 @@ async function main() {
     mxfIncludeNight: envBool("MXF_INCLUDE_NIGHT", true),
     notifyWatch: envBool("NOTIFY_WATCH", true),
     notifyCloseSummary: envBool("NOTIFY_CLOSE_SUMMARY", true),
+    capitalNtd: envPositiveNum("ACCOUNT_CAPITAL_NTD", DEFAULT_CAPITAL_NTD),
+    riskPct: envPositiveNum("RISK_PER_TRADE_PCT", DEFAULT_RISK_PCT),
+    allowLockedAlerts: envBool("ALLOW_LOCKED_ALERTS", false),
   }
 
   const hasDiscord = Boolean(creds.discordWebhookUrl)
@@ -104,6 +117,7 @@ async function main() {
   const configSummary = [
     cfg.enableSSF ? `個股期貨(${cfg.ssfMode}/${cfg.ssfPreset}${cfg.ssfCustom ? `/自選:${cfg.ssfCustom}` : ""})` : "個股期貨(關)",
     cfg.enableMXF ? `台指15m(${cfg.mxfMarket.toUpperCase()}/${cfg.mxfPreset.toUpperCase()}${cfg.mxfIncludeNight ? "/含夜盤" : "/僅日盤"})` : "台指15m(關)",
+    `風控預算(本金NT$${cfg.capitalNtd.toLocaleString()}/${(cfg.riskPct * 100).toFixed(2)}%)`,
   ].join(" ｜ ")
 
   // 1. Manual Connection Test
@@ -122,6 +136,8 @@ async function main() {
         mode: cfg.ssfMode,
         presetKey: cfg.ssfPreset,
         rawCustom: cfg.ssfCustom,
+        capitalNtd: cfg.capitalNtd,
+        riskPct: cfg.riskPct,
       })
       const payload = buildSSFCloseSummaryPayload(ssfData, "📡 【手動即時掃描彙整】個股期貨日 K")
       const res = await dispatchAlerts(creds, payload, "台股個股期貨 V4 掃描機器人")
@@ -131,6 +147,8 @@ async function main() {
       const mxfData = await runMXFScan({
         market: cfg.mxfMarket,
         presetKey: cfg.mxfPreset,
+        capitalNtd: cfg.capitalNtd,
+        riskPct: cfg.riskPct,
       })
       const payload = buildMXFSummaryPayload(mxfData, "📡 【手動即時盤面摘要】小台指 15 分 K")
       const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
@@ -156,6 +174,8 @@ async function main() {
         mode: cfg.ssfMode,
         presetKey: cfg.ssfPreset,
         rawCustom: cfg.ssfCustom,
+        capitalNtd: cfg.capitalNtd,
+        riskPct: cfg.riskPct,
       })
       const items = ssfData.items || []
       console.log("[alert-bot] SSF scanned:", JSON.stringify(ssfData.counts))
@@ -176,10 +196,18 @@ async function main() {
           }
         }
       } else {
-        const newBreakouts = items.filter((it) => {
+        const rawBreakouts = items.filter((it) => {
           if (it.verdict !== "LONG_SIGNAL" && it.verdict !== "SHORT_SIGNAL") return false
           return !state.sentKeys[`SSF|${clock.dateStr}|${it.cid}|${it.verdict}`]
         })
+        const suppressed = rawBreakouts.filter((it) => !isActionableSSFBreakout(it, { allowLocked: cfg.allowLockedAlerts }))
+        if (suppressed.length > 0) {
+          console.log(
+            "[alert-bot] SSF suppressed locked/illiquid breakouts:",
+            suppressed.map((it) => `${it.cid}(${it.riskPlan?.lockReason || `spread=${it.spreadPct}% vol=${it.avgVol20}`})`).join(", ")
+          )
+        }
+        const newBreakouts = rawBreakouts.filter((it) => isActionableSSFBreakout(it, { allowLocked: cfg.allowLockedAlerts }))
         if (newBreakouts.length > 0) {
           const payload = buildSSFBreakoutPayload(newBreakouts, clock.iso, ssfData.preset?.name || "V4")
           const res = await dispatchAlerts(creds, payload, "台股個股期貨 V4 掃描機器人")
@@ -222,6 +250,8 @@ async function main() {
       const mxfData = await runMXFScan({
         market: cfg.mxfMarket,
         presetKey: cfg.mxfPreset,
+        capitalNtd: cfg.capitalNtd,
+        riskPct: cfg.riskPct,
       })
       const scan = mxfData.scan
       console.log(`[alert-bot] MXF (${mxfSess.session}) scanned: verdict=${scan.verdict} (${scan.passedCount}/${scan.totalGates})`)
@@ -237,20 +267,24 @@ async function main() {
         }
       }
 
-      // Immediate 15m Breakout Signal
+      // Immediate 15m Breakout Signal (suppressed if risk-locked at 0 contracts unless allowed)
       if (scan.verdict === "LONG_SIGNAL" || scan.verdict === "SHORT_SIGNAL") {
-        const barLabel = scan.latestBar?.label || `${clock.dateStr} ${clock.hmStr}`
-        const sigKey = `MXF|${barLabel}|${scan.verdict}`
-        if (!state.sentKeys[sigKey]) {
-          const payload = buildMXFSignalPayload(
-            mxfData,
-            mxfSess.session === "night"
-              ? "🚨 【夜盤 15m 起爆訊號】小台指 V4"
-              : "🚨 【日盤 15m 起爆訊號】小台指 V4"
-          )
-          const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
-          console.log("[alert-bot] MXF breakout dispatch:", JSON.stringify(res))
-          if (res.anySuccess) state.sentKeys[sigKey] = nowIso
+        if (!cfg.allowLockedAlerts && scan.riskPlan?.riskLocked) {
+          console.log(`[alert-bot] MXF suppressed locked breakout (${cfg.mxfMarket}): ${scan.riskPlan.lockReason}`)
+        } else {
+          const barLabel = scan.latestBar?.label || `${clock.dateStr} ${clock.hmStr}`
+          const sigKey = `MXF|${barLabel}|${scan.verdict}`
+          if (!state.sentKeys[sigKey]) {
+            const payload = buildMXFSignalPayload(
+              mxfData,
+              mxfSess.session === "night"
+                ? "🚨 【夜盤 15m 起爆訊號】小台指 V4"
+                : "🚨 【日盤 15m 起爆訊號】小台指 V4"
+            )
+            const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
+            console.log("[alert-bot] MXF breakout dispatch:", JSON.stringify(res))
+            if (res.anySuccess) state.sentKeys[sigKey] = nowIso
+          }
         }
       } else if (scan.verdict === "COMPRESSED_WATCH" && cfg.notifyWatch) {
         const bucket2h = Math.floor(clock.hh / 2)

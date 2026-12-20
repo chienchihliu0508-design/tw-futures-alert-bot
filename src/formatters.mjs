@@ -14,8 +14,23 @@ function fmtSignPct(v) {
 function tagForSSF(it) {
   const tags = []
   if (it.isCustom) tags.push("自選")
+  if (it.officialRegistryVerified === false || it.registryVerified === false) {
+    tags.push("⚠️乘數未驗證")
+  }
+  if (it.riskPlan?.riskLocked) {
+    tags.push("🔒0口鎖定")
+  }
   if (it.liquidityWarn) tags.push(`⚠️價差${it.spreadPct ?? "—"}%/低量`)
   return tags.length ? ` [${tags.join(" · ")}]` : ""
+}
+
+function fmtRiskLine(rp) {
+  if (!rp) return "—"
+  if (rp.riskLocked) {
+    const costPart = rp.riskPerContractNtd != null ? `單口風險 NT$${rp.riskPerContractNtd.toLocaleString()}｜` : ""
+    return `🔒 ${costPart}${rp.lockReason || "鎖定 0 口"}`
+  }
+  return `單口含費稅滑價 **NT$${rp.riskPerContractNtd.toLocaleString()}** (費${rp.roundtripFeeNtd}/稅${rp.roundtripTaxNtd}/滑${rp.estSlippageNtd})｜預算 NT$${rp.riskBudgetNtd.toLocaleString()} → 可下 **${rp.maxContracts} 口**`
 }
 
 export function buildTestPayload(clockIso, configSummary) {
@@ -62,6 +77,7 @@ export function buildSSFBreakoutPayload(items, clockIso, presetName, heading = "
         { name: "進場參考 → 初始停損", value: `${fmt(tp.entryPrice)} → **${fmt(tp.stopPrice)}** (${fmt(tp.stopPct)}%)`, inline: true },
         { name: "保本 (+1.5R)／目標 (+3R)", value: `${fmt(tp.beTriggerPrice)} ／ **${fmt(tp.target3RPrice)}**`, inline: true },
         { name: "委買賣價差", value: it.spreadPct != null ? `${it.spreadPct}%${it.liquidityWarn ? " ⚠️注意滑價" : " (流動性佳)"}` : "—", inline: true },
+        { name: "風控口數試算（含費稅滑價）", value: fmtRiskLine(it.riskPlan), inline: false },
       ],
       footer: { text: `${presetName} · ${clockIso}` },
     }
@@ -73,7 +89,7 @@ export function buildSSFBreakoutPayload(items, clockIso, presetName, heading = "
     const tp = it.tradePlan || {}
     const ind = it.indicators || {}
     lines.push(
-      `${isLong ? "🟢 <b>做多起爆</b>" : "🔴 <b>做空起爆</b>"} <b>${escapeHtml(it.name)}</b> (<code>${escapeHtml(it.cid)}${it.stockId ? `/${escapeHtml(it.stockId)}` : ""}</code>)${escapeHtml(tagForSSF(it))}`
+      `${isLong ? "🟢 <b>做多起爆</b>" : "🔴 <b>做空起爆</b>"} <b>${escapeHtml(it.name)}</b> (<code>${escapeHtml(it.cid)}${it.stockId ? `/${it.stockId}` : ""}</code>)${escapeHtml(tagForSSF(it))}`
     )
     lines.push(
       `  價 <code>${fmt(it.lastPrice)}</code> (${fmtSignPct(it.diffRate)})｜量 <code>${(it.volume ?? 0).toLocaleString()}</code>口｜${fmt(ind.volRatio)}×均量`
@@ -81,6 +97,14 @@ export function buildSSFBreakoutPayload(items, clockIso, presetName, heading = "
     lines.push(
       `  進 <code>${fmt(tp.entryPrice)}</code>｜損 <code>${fmt(tp.stopPrice)}</code> (-${fmt(tp.stopPct)}%)｜3R <code>${fmt(tp.target3RPrice)}</code>`
     )
+    if (it.riskPlan) {
+      const rp = it.riskPlan
+      lines.push(
+        rp.riskLocked
+          ? `  🔒 ${escapeHtml(rp.lockReason || "風控鎖定 0 口")}`
+          : `  🛡️ 單口風險 NT$${rp.riskPerContractNtd.toLocaleString()} (含費${rp.roundtripFeeNtd}/稅${rp.roundtripTaxNtd}/滑${rp.estSlippageNtd}) → 可下 <b>${rp.maxContracts}</b> 口`
+      )
+    }
     if (it.liquidityWarn) lines.push(`  ⚠️ 流動性警示：價差 ${it.spreadPct ?? "—"}% / 20日均量 ${it.avgVol20 ?? "—"} 口`)
     lines.push("")
   }
@@ -131,13 +155,15 @@ export function buildSSFWatchPayload(items, clockIso, presetName) {
 export function buildSSFCloseSummaryPayload(scanData, titlePrefix = "🔔 【13:15 尾盤確認】個股期貨日 K 波段掃描") {
   const items = scanData.items || []
   const triggered = items.filter((i) => i.verdict === "LONG_SIGNAL" || i.verdict === "SHORT_SIGNAL")
+  const actionable = triggered.filter((i) => !i.riskPlan?.riskLocked && i.officialRegistryVerified !== false && i.registryVerified !== false)
+  const locked = triggered.filter((i) => !actionable.includes(i))
   const watches = items.filter((i) => i.verdict === "COMPRESSED_WATCH")
   const clockIso = scanData.scannedAt || ""
   const modeLabel = scanData.mode === "core" ? "核心 15 檔" : "動態前 25 大"
 
   const embeds = []
-  if (triggered.length > 0) {
-    embeds.push(...buildSSFBreakoutPayload(triggered, clockIso, scanData.preset?.name || "V4", titlePrefix).discordEmbeds.slice(0, 7))
+  if (actionable.length > 0) {
+    embeds.push(...buildSSFBreakoutPayload(actionable, clockIso, scanData.preset?.name || "V4", titlePrefix).discordEmbeds.slice(0, 7))
   }
 
   const watchSummary =
@@ -152,35 +178,55 @@ export function buildSSFCloseSummaryPayload(scanData, titlePrefix = "🔔 【13:
           .join("\n")
       : "今日無波動壓縮觀察標的。"
 
+  const fields = [
+    { name: "掃描統計", value: `共 ${scanData.counts?.total ?? items.length} 檔（${modeLabel}＋自選 ${scanData.counts?.customCount ?? 0} 檔）`, inline: true },
+    { name: "訊號結果", value: `可執行起爆 **${actionable.length}** 檔｜風控鎖定(0口) **${locked.length}** 檔｜蓄勢 **${watches.length}** 檔`, inline: true },
+  ]
+  if (locked.length > 0) {
+    fields.push({
+      name: "🔒 風控鎖定（0 口不執行）",
+      value: locked
+        .slice(0, 6)
+        .map((it) => `• **${it.name} (${it.cid})**：${it.riskPlan?.lockReason || "乘數未驗證或超過單筆風險預算"}`)
+        .join("\n"),
+      inline: false,
+    })
+  }
+  fields.push({ name: "波動壓縮觀察清單 (Top 6)", value: watchSummary, inline: false })
+
   embeds.push({
     title: triggered.length > 0 ? `📋 ${titlePrefix} — 彙整摘要` : `${titlePrefix} — 今日無起爆訊號（維持空手）`,
     url: SSF_URL,
-    color: triggered.length > 0 ? 0x1e3a8a : 0x475569,
-    fields: [
-      { name: "掃描統計", value: `共 ${scanData.counts?.total ?? items.length} 檔（${modeLabel}＋自選 ${scanData.counts?.customCount ?? 0} 檔）`, inline: true },
-      { name: "訊號結果", value: `起爆 **${triggered.length}** 檔（多 ${scanData.counts?.triggeredLong ?? 0} / 空 ${scanData.counts?.triggeredShort ?? 0}）｜蓄勢 **${watches.length}** 檔`, inline: true },
-      { name: "波動壓縮觀察清單 (Top 6)", value: watchSummary, inline: false },
-    ],
+    color: actionable.length > 0 ? 0x1e3a8a : locked.length > 0 ? 0xb45309 : 0x475569,
+    fields,
     footer: { text: `建議於 13:20–13:44 確認量價與買賣價差後執行 · ${clockIso}` },
   })
 
   const tgLines = [
     `<b>${escapeHtml(titlePrefix)}</b>`,
     `🕒 <code>${escapeHtml(clockIso)}</code>｜${modeLabel}（共 ${scanData.counts?.total ?? items.length} 檔）`,
-    `📊 起爆 <b>${triggered.length}</b> 檔（多 ${scanData.counts?.triggeredLong ?? 0} / 空 ${scanData.counts?.triggeredShort ?? 0}）｜蓄勢 <b>${watches.length}</b> 檔`,
+    `📊 可執行起爆 <b>${actionable.length}</b> 檔｜風控鎖定(0口) <b>${locked.length}</b> 檔｜蓄勢 <b>${watches.length}</b> 檔`,
     "",
   ]
-  if (triggered.length > 0) {
-    tgLines.push("<b>🚀 確認起爆清單（5/5 閘門通過）：</b>")
-    for (const it of triggered.slice(0, 8)) {
+  if (actionable.length > 0) {
+    tgLines.push("<b>🚀 可執行起爆清單（5/5 閘門＋風控通過）：</b>")
+    for (const it of actionable.slice(0, 8)) {
       const tp = it.tradePlan || {}
+      const rpTxt = it.riskPlan ? `｜可下 ${it.riskPlan.maxContracts} 口` : ""
       tgLines.push(
-        `${it.verdict === "LONG_SIGNAL" ? "🟢多" : "🔴空"} <b>${escapeHtml(it.name)}</b>(<code>${escapeHtml(it.cid)}</code>)${escapeHtml(tagForSSF(it))} 價 <code>${fmt(it.lastPrice)}</code>｜損 <code>${fmt(tp.stopPrice)}</code>｜3R <code>${fmt(tp.target3RPrice)}</code>`
+        `${it.verdict === "LONG_SIGNAL" ? "🟢多" : "🔴空"} <b>${escapeHtml(it.name)}</b>(<code>${escapeHtml(it.cid)}</code>)${escapeHtml(tagForSSF(it))} 價 <code>${fmt(it.lastPrice)}</code>｜損 <code>${fmt(tp.stopPrice)}</code>｜3R <code>${fmt(tp.target3RPrice)}</code>${rpTxt}`
       )
     }
     tgLines.push("")
-  } else {
+  } else if (locked.length === 0) {
     tgLines.push("✅ 今日尾盤無 5/5 起爆訊號，嚴守紀律維持空手觀望。\n")
+  }
+  if (locked.length > 0) {
+    tgLines.push("<b>🔒 風控鎖定 (0 口，不建議執行)：</b>")
+    for (const it of locked.slice(0, 6)) {
+      tgLines.push(`• <b>${escapeHtml(it.name)}</b>(<code>${escapeHtml(it.cid)}</code>) ${escapeHtml(it.riskPlan?.lockReason || "鎖定 0 口")}`)
+    }
+    tgLines.push("")
   }
   if (watches.length > 0) {
     tgLines.push("<b>🟡 蓄勢壓縮觀察：</b>")
@@ -202,9 +248,22 @@ export function buildMXFSignalPayload(data, heading = "🚨 【15m 起爆訊號�
   const scan = data.scan || {}
   const tp = scan.tradePlan || {}
   const ind = scan.latestIndicators || {}
+  const rp = scan.riskPlan || data.riskPlan || null
   const isLong = scan.verdict === "LONG_SIGNAL"
   const dirLabel = isLong ? "🟢 做多起爆 (LONG 6/6)" : "🔴 做空起爆 (SHORT 6/6)"
   const mktName = data.market?.displayName || "小台指 MXF"
+
+  const fields = [
+    { name: "K 棒時間", value: scan.latestBar?.label || data.scannedAt, inline: true },
+    { name: "最新價 / EMA50", value: `**${fmt(data.liveQuote?.lastPrice)}** / ${fmt(ind.ema50)}`, inline: true },
+    { name: "壓縮比 / 量能比", value: `${fmt(ind.compRatio)}×ATR ｜ ${fmt(ind.volRatio)}×量`, inline: true },
+    { name: "進場參考 → 初始停損", value: `${fmt(tp.entryPrice)} → **${fmt(tp.stopPrice)}** (${fmt(tp.stopDist)} 點)`, inline: true },
+    { name: "保本 (+1.5R) / 目標 (+3R)", value: `${fmt(tp.beTriggerPrice)} / **${fmt(tp.target3RPrice)}**`, inline: true },
+    { name: "吊燈移動停利 / EMA13", value: `${fmt(tp.chandelierPrice)} / ${fmt(tp.ema13Exit)}`, inline: true },
+  ]
+  if (rp) {
+    fields.push({ name: "風控口數試算（含費稅滑價）", value: fmtRiskLine(rp), inline: false })
+  }
 
   const embeds = [
     {
@@ -212,29 +271,29 @@ export function buildMXFSignalPayload(data, heading = "🚨 【15m 起爆訊號�
       description: scan.verdictDetail || "",
       url: MXF_URL,
       color: isLong ? 0x0f7b4b : 0xc0262d,
-      fields: [
-        { name: "K 棒時間", value: scan.latestBar?.label || data.scannedAt, inline: true },
-        { name: "最新價 / EMA50", value: `**${fmt(data.liveQuote?.lastPrice)}** / ${fmt(ind.ema50)}`, inline: true },
-        { name: "壓縮比 / 量能比", value: `${fmt(ind.compRatio)}×ATR ｜ ${fmt(ind.volRatio)}×量`, inline: true },
-        { name: "進場參考 → 初始停損", value: `${fmt(tp.entryPrice)} → **${fmt(tp.stopPrice)}** (${fmt(tp.stopDist)} 點)`, inline: true },
-        { name: "保本 (+1.5R) / 目標 (+3R)", value: `${fmt(tp.beTriggerPrice)} / **${fmt(tp.target3RPrice)}**`, inline: true },
-        { name: "吊燈移動停利 / EMA13", value: `${fmt(tp.chandelierPrice)} / ${fmt(tp.ema13Exit)}`, inline: true },
-      ],
+      fields,
       footer: { text: `${data.preset?.name || "V4"} · ${data.scannedAt}` },
     },
   ]
 
-  const telegramHtml = [
+  const telegramHtmlLines = [
     `<b>${escapeHtml(heading)}</b>`,
     `${isLong ? "🟢 <b>做多起爆 (6/6)</b>" : "🔴 <b>做空起爆 (6/6)</b>"}｜<b>${escapeHtml(mktName)}</b>`,
     `🕒 K棒：<code>${escapeHtml(scan.latestBar?.label || data.scannedAt)}</code>`,
     `💰 最新價 <code>${fmt(data.liveQuote?.lastPrice)}</code>｜EMA50 <code>${fmt(ind.ema50)}</code>`,
     `🎯 進 <code>${fmt(tp.entryPrice)}</code>｜損 <code>${fmt(tp.stopPrice)}</code> (<code>${fmt(tp.stopDist)}</code>點)｜3R <code>${fmt(tp.target3RPrice)}</code>`,
     `🛡️ 保本 <code>${fmt(tp.beTriggerPrice)}</code>｜吊燈 <code>${fmt(tp.chandelierPrice)}</code>`,
-    `🔗 <a href="${MXF_URL}">開啟小台指 15m 掃描站</a>`,
-  ].join("\n")
+  ]
+  if (rp) {
+    telegramHtmlLines.push(
+      rp.riskLocked
+        ? `🔒 ${escapeHtml(rp.lockReason || "鎖定 0 口")}`
+        : `📊 單口風險 NT$${rp.riskPerContractNtd.toLocaleString()} (含費${rp.roundtripFeeNtd}/稅${rp.roundtripTaxNtd}/滑${rp.estSlippageNtd}) → 可下 <b>${rp.maxContracts}</b> 口`
+    )
+  }
+  telegramHtmlLines.push(`🔗 <a href="${MXF_URL}">開啟小台指 15m 掃描站</a>`)
 
-  return { discordContent: `**${heading}** — ${dirLabel}`, discordEmbeds: embeds, telegramHtml }
+  return { discordContent: `**${heading}** — ${dirLabel}`, discordEmbeds: embeds, telegramHtml: telegramHtmlLines.join("\n") }
 }
 
 export function buildMXFWatchPayload(data) {
@@ -275,6 +334,7 @@ export function buildMXFSummaryPayload(data, titlePrefix = "🔔 【13:15 尾盤
   const ind = scan.latestIndicators || {}
   const brief = data.dailyBrief || {}
   const tp = scan.tradePlan || {}
+  const rp = scan.riskPlan || data.riskPlan || null
   const mktName = data.market?.displayName || "小台指 MXF"
   const isTriggered = scan.verdict === "LONG_SIGNAL" || scan.verdict === "SHORT_SIGNAL"
 
@@ -300,6 +360,13 @@ export function buildMXFSummaryPayload(data, titlePrefix = "🔔 【13:15 尾盤
       inline: false,
     })
   }
+  if (rp) {
+    fields.push({
+      name: "風控口數試算（含費稅滑價）",
+      value: fmtRiskLine(rp),
+      inline: false,
+    })
+  }
 
   const embeds = [
     {
@@ -322,6 +389,13 @@ export function buildMXFSummaryPayload(data, titlePrefix = "🔔 【13:15 尾盤
   if (isTriggered) {
     tgLines.push(
       `🎯 進 <code>${fmt(tp.entryPrice)}</code>｜損 <code>${fmt(tp.stopPrice)}</code> (<code>${fmt(tp.stopDist)}</code>點)｜3R <code>${fmt(tp.target3RPrice)}</code>`
+    )
+  }
+  if (rp) {
+    tgLines.push(
+      rp.riskLocked
+        ? `🔒 ${escapeHtml(rp.lockReason || "鎖定 0 口")}`
+        : `🛡️ 單口風險 NT$${rp.riskPerContractNtd.toLocaleString()} → 可下 <b>${rp.maxContracts}</b> 口`
     )
   }
   tgLines.push(`📝 ${escapeHtml(brief.summaryNote || "")}`)
