@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>台股個股期貨 · 布林遲滯通道實戰雷達</title>
+  <meta name="description" content="臺灣期交所官方即時行情與 Panama 向後調整日K引擎，即時追蹤個股期貨與台指期多週期布林遲滯通道（L=20/50/100, ±1σ）進出場訊號與風控口數。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">BB</span>
+        <div>
+          <h1 class="brand-title">台股個股期貨 · 布林遲滯實戰雷達</h1>
+          <p class="brand-sub">臺灣期交所官方即時報價 ＋ Panama 換月調整日 K · 零未來函數次日開盤 SOP</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <div class="clock-readout">
+          <span id="marketSessionBadge" class="session-tag">載入中</span>
+          <span id="scannedAtText" class="mono muted">—</span>
+        </div>
+        <button id="themeToggleBtn" type="button" class="btn btn-ghost" title="切換深淺主題">深色</button>
+        <button id="refreshBtn" type="button" class="btn btn-primary">重新掃描</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- Control Strip -->
+    <section class="control-panel" aria-label="掃描參數與風控設定">
+      <div class="control-row">
+        <div class="control-group">
+          <label class="field-label" for="strategySelect">策略引擎</label>
+          <select id="strategySelect" class="select-input">
+            <option value="bb_multi_lo">三階分批 BB(20/50/100, ±1σ) 純多遲滯</option>
+            <option value="bb20_lo">單口極簡 BB(20, ±1σ) 純多遲滯</option>
+          </select>
+        </div>
+
+        <div class="control-group">
+          <label class="field-label" for="modeSelect">掃描範圍</label>
+          <select id="modeSelect" class="select-input">
+            <option value="core">核心 15 檔股期 ＋ 台指期</option>
+            <option value="dynamic">期交所動態前 25 大熱門股期</option>
+          </select>
+        </div>
+
+        <div class="control-group control-grow">
+          <label class="field-label" for="customTickersInput">自選股期（股號 / 代碼 / 中文，逗號分隔）</label>
+          <div class="input-with-btn">
+            <input id="customTickersInput" type="text" class="text-input mono" placeholder="例：2330, 3037, QFF, 台光電" />
+            <button id="applyCustomBtn" type="button" class="btn btn-secondary">套用</button>
+          </div>
+        </div>
+
+        <div class="control-group control-compact">
+          <label class="field-label" for="capitalInput">帳戶本金 (NT$)</label>
+          <input id="capitalInput" type="number" min="100000" step="100000" value="1400000" class="text-input mono" />
+        </div>
+
+        <div class="control-group control-tiny">
+          <label class="field-label" for="riskPctInput">單筆風險 %</label>
+          <input id="riskPctInput" type="number" min="0.2" max="5" step="0.1" value="1.0" class="text-input mono" />
+        </div>
+      </div>
+
+      <div id="strategyNoteBar" class="strategy-note">
+        <span id="strategyRuleText">收盤站上 +1σ → 次日開盤進多；收盤跌破 -1σ → 次日開盤平倉；中間 ±1σ 緩衝帶不洗盤。</span>
+        <span id="strategyBenchText" class="mono muted">10年15檔年化 25.3% · Sharpe 1.69 · MDD -15.5%</span>
+      </div>
+    </section>
+
+    <!-- KPI Filter Strip -->
+    <section class="kpi-strip" aria-label="即時訊號統計與篩選">
+      <button type="button" class="kpi-tile is-active" data-filter="ALL" id="filterAll">
+        <span class="kpi-label">全部掃描標的</span>
+        <strong id="kpiTotal" class="kpi-val mono">—</strong>
+        <span id="kpiListedSub" class="kpi-sub">期交所掛牌數 —</span>
+      </button>
+      <button type="button" class="kpi-tile kpi-buy" data-filter="BUY" id="filterBuy">
+        <span class="kpi-label">今日新進場 / 加碼</span>
+        <strong id="kpiNewBuy" class="kpi-val mono">—</strong>
+        <span class="kpi-sub">突破 +1σ · 明日開盤執行</span>
+      </button>
+      <button type="button" class="kpi-tile kpi-exit" data-filter="EXIT" id="filterExit">
+        <span class="kpi-label">今日觸發減碼 / 清倉</span>
+        <strong id="kpiNewExit" class="kpi-val mono">—</strong>
+        <span class="kpi-sub">跌破 -1σ · 明日開盤執行</span>
+      </button>
+      <button type="button" class="kpi-tile kpi-hold" data-filter="HOLD" id="filterHold">
+        <span class="kpi-label">多頭續抱中</span>
+        <strong id="kpiHold" class="kpi-val mono">—</strong>
+        <span class="kpi-sub">仍在 -1σ 防線上方</span>
+      </button>
+      <button type="button" class="kpi-tile kpi-watch" data-filter="WATCH" id="filterWatch">
+        <span class="kpi-label">空手蓄勢觀察</span>
+        <strong id="kpiWatch" class="kpi-val mono">—</strong>
+        <span class="kpi-sub">距 +1σ ≤ 2.2%</span>
+      </button>
+    </section>
+
+    <!-- Error / Status Notice -->
+    <div id="statusBanner" class="status-banner hidden" role="alert"></div>
+
+    <!-- Main Signal Table -->
+    <section class="table-section" aria-label="即時掃描清單">
+      <div class="section-header">
+        <div>
+          <h2 class="section-title">實戰訊號總表</h2>
+          <p class="section-desc">點擊任一列開啟 85 日布林遲滯通道走勢圖、三週期數值與明日開盤下單計畫</p>
+        </div>
+        <div class="table-meta mono muted" id="tableCountText">讀取期交所即時資料中...</div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="signal-table">
+          <thead>
+            <tr>
+              <th>商品 / 合約</th>
+              <th class="num">現價 / 漲跌</th>
+              <th>動作判讀（次日開盤 SOP）</th>
+              <th class="center">通道燈號</th>
+              <th class="num">進場線 (+1σ)</th>
+              <th class="num">退場防線 (-1σ)</th>
+              <th class="num">量能 / 價差</th>
+              <th class="num">建議口數</th>
+            </tr>
+          </thead>
+          <tbody id="signalTableBody">
+            <tr>
+              <td colspan="8" class="empty-cell">正在向臺灣期交所擷取最新行情與 7 個月 Panama 歷史日 K，首次載入約需 4～8 秒...</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Recent Flips + Collapsible Backtest & SOP -->
+    <section class="lower-grid">
+      <div class="panel-box">
+        <div class="panel-head">
+          <h2 class="section-title">近 20 日通道翻轉紀錄</h2>
+          <span class="mono muted" id="recentFlipsCount">—</span>
+        </div>
+        <div id="recentFlipsList" class="flips-list">
+          <div class="muted">載入中...</div>
+        </div>
+      </div>
+
+      <div class="panel-box">
+        <div class="panel-head">
+          <h2 class="section-title">實證數據與每日實戰 SOP</h2>
+          <span class="tag-neutral">已驗證優於 V4</span>
+        </div>
+        <div class="sop-body">
+          <div class="proof-table-wrap">
+            <table class="mini-proof-table mono">
+              <thead>
+                <tr>
+                  <th>15檔個股期對決（扣成本）</th>
+                  <th class="num">10年年化 / Sh</th>
+                  <th class="num">10年 MDD</th>
+                  <th class="num">3年期交所實測</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="row-highlight">
+                  <td>BB(20/50/100) 三階遲滯</td>
+                  <td class="num pos">25.3% / 1.69</td>
+                  <td class="num">-15.5%</td>
+                  <td class="num pos">27.7% / Sh 1.41</td>
+                </tr>
+                <tr class="row-highlight">
+                  <td>BB(20, ±1σ) 單口遲滯</td>
+                  <td class="num pos">24.2% / 1.72</td>
+                  <td class="num">-12.1%</td>
+                  <td class="num pos">27.7% / Sh 1.52</td>
+                </tr>
+                <tr>
+                  <td>原 V4 壓縮起爆（預設）</td>
+                  <td class="num muted">0.5% / 0.15</td>
+                  <td class="num">-8.8%</td>
+                  <td class="num neg">-1.7% / Sh -0.40</td>
+                </tr>
+                <tr>
+                  <td>Buy &amp; Hold 基準</td>
+                  <td class="num">31.8% / 1.30</td>
+                  <td class="num neg">-33.2%</td>
+                  <td class="num">33.1% / Sh 1.07</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <ol class="sop-steps">
+            <li><strong>13:20 尾盤預警推播</strong>：Discord 提前通知逼近翻轉的標的，確認買賣價差是否 ≤ 0.5% 與 20 日均量 ≥ 200 口。</li>
+            <li><strong>14:00 收盤正式確認</strong>：期交所日盤正式結算後，僅以「收盤確認突破 `+1σ` 或跌破 `-1σ`」為準，盤中上下影線一律忽略。</li>
+            <li><strong>次交易日 08:45 開盤執行</strong>：嚴格零未來函數口徑，開盤掛合理限價進出場；高價股單口風險超預算時，一律改用 100 股小型個股期。</li>
+            <li><strong>每逢第三個星期三結算</strong>：持有部位於結算前一日（週二）尾盤跨月轉倉，確保連續吃滿大波段。</li>
+          </ol>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-over Detail Drawer -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="detailDrawer" class="detail-drawer hidden" aria-label="個股期貨詳細走勢與下單計畫">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title-row">
+          <h2 id="drawerTitle" class="drawer-title">—</h2>
+          <span id="drawerContract" class="mono tag-neutral">—</span>
+        </div>
+        <p id="drawerSub" class="drawer-sub mono muted">—</p>
+      </div>
+      <button id="closeDrawerBtn" type="button" class="btn btn-ghost" aria-label="關閉面板">關閉 ✕</button>
+    </div>
+
+    <div class="drawer-body">
+      <div id="drawerVerdictBox" class="verdict-banner"></div>
+
+      <!-- Interactive Chart -->
+      <div class="drawer-card">
+        <div class="chart-toolbar">
+          <div class="chart-toggle-group">
+            <button type="button" class="chip-btn is-active" data-chart-win="20" id="chartWin20">BB(20, ±1σ)</button>
+            <button type="button" class="chip-btn" data-chart-win="50" id="chartWin50">BB(50, ±1σ)</button>
+          </div>
+          <div id="drawerChartReadout" class="mono muted chart-readout">移動游標檢視數值</div>
+        </div>
+        <canvas id="drawerCanvas" class="drawer-canvas"></canvas>
+        <div class="chart-legend">
+          <span><i class="leg-line leg-price"></i>Panama 收盤</span>
+          <span><i class="leg-line leg-up"></i>+1σ 進場線</span>
+          <span><i class="leg-line leg-dn"></i>-1σ 退場線</span>
+          <span><i class="leg-dot leg-buy"></i>▲ 進多</span>
+          <span><i class="leg-dot leg-exit"></i>▼ 平倉</span>
+        </div>
+      </div>
+
+      <!-- 3-Horizon Matrix -->
+      <div class="drawer-card">
+        <h3 class="card-subtitle">多週期通道狀態明細</h3>
+        <div id="drawerHorizonGrid" class="horizon-grid"></div>
+      </div>
+
+      <!-- Execution Plan -->
+      <div class="drawer-card">
+        <div class="panel-head">
+          <h3 class="card-subtitle">實戰風控與執行檢核</h3>
+          <button id="copyPlanBtn" type="button" class="btn btn-secondary btn-sm">複製執行筆記</button>
+        </div>
+        <div id="drawerPlanList" class="plan-grid mono"></div>
+      </div>
+    </div>
+  </aside>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>資料來源：臺灣期貨交易所 TAIFEX 官方即時報價與每日交易行情 · Panama 向後調整</span>
+      <span>本工具僅供量化訊號研究與風控試算，不構成個別投資建議，實盤交易請自負風險。</span>
+    </div>
+  </footer>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

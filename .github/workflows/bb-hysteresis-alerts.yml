@@ -1,0 +1,70 @@
+name: TW SSF Bollinger Hysteresis Alerts (13:20 & 14:00 TPE)
+
+on:
+  schedule:
+    # Mon-Fri 13:20 TPE (05:20 UTC) pre-close check & 14:00 TPE (06:00 UTC) official post-close confirmation
+    - cron: "20 5 * * 1-5"
+    - cron: "0 6 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "執行模式（summary_now=立刻掃描並推播現況｜test=發送連線測試｜auto=依時段自動判斷）"
+        required: true
+        default: "summary_now"
+        type: choice
+        options:
+          - summary_now
+          - test
+          - auto
+      bb_strategy:
+        description: "布林遲滯模式（bb_multi_lo=三階 20/50/100｜bb20_lo=單口 20D）"
+        required: false
+        default: "bb_multi_lo"
+        type: choice
+        options:
+          - bb_multi_lo
+          - bb20_lo
+
+concurrency:
+  group: tw-ssf-bb-hyst-alerts
+  cancel-in-progress: false
+
+jobs:
+  scan-and-notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore BB deduplication state cache
+        uses: actions/cache/restore@v4
+        with:
+          path: state/bb-sent-cache.json
+          key: bb-alert-dedup-v1-${{ github.run_id }}
+          restore-keys: |
+            bb-alert-dedup-v1-
+
+      - name: Run BB Hysteresis Scanner & Push Alerts
+        env:
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'auto' }}
+          BB_STRATEGY: ${{ github.event.inputs.bb_strategy || vars.BB_STRATEGY || 'bb_multi_lo' }}
+          SSF_CUSTOM_TICKERS: ${{ vars.SSF_CUSTOM_TICKERS || '' }}
+          ACCOUNT_CAPITAL_NTD: ${{ vars.ACCOUNT_CAPITAL_NTD || '1400000' }}
+          RISK_PER_TRADE_PCT: ${{ vars.RISK_PER_TRADE_PCT || '0.01' }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: node src/run-bb-alerts.mjs
+
+      - name: Save BB deduplication state cache
+        if: always() && (github.event.inputs.run_mode == '' || github.event.inputs.run_mode == 'auto')
+        uses: actions/cache/save@v4
+        with:
+          path: state/bb-sent-cache.json
+          key: bb-alert-dedup-v1-${{ github.run_id }}

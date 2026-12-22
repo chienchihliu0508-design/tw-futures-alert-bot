@@ -1,0 +1,7 @@
+{
+  "name": "tw-bb-hyst-radar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Taiwan SSF & TX Multi-Horizon Bollinger Hysteresis Real-Time Scanner"
+}
