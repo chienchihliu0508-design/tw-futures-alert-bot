@@ -6,13 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: "執行模式（test=發送連線測試｜summary_now=立刻掃描並推播現況｜auto=一般排程判斷）"
+        description: "執行模式（test=發送連線測試｜summary_now=立刻掃描並推播現況｜div_now=立即推播微台背離盤況｜auto=一般排程判斷）"
         required: true
         default: "test"
         type: choice
         options:
           - test
           - summary_now
+          - div_now
           - auto
 
 concurrency:
@@ -32,15 +33,18 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Restore deduplication state cache
+      - name: Restore deduplication & rolling bar cache
         uses: actions/cache/restore@v4
         with:
-          path: state/sent-cache.json
-          key: alert-dedup-v1-${{ github.run_id }}
+          path: |
+            state/sent-cache.json
+            state/div-bars-cache.json
+          key: alert-dedup-v2-${{ github.run_id }}
           restore-keys: |
+            alert-dedup-v2-
             alert-dedup-v1-
 
-      - name: Run SSF + MXF Scanner & Push Alerts
+      - name: Run SSF + MXF + Divergence Scanner & Push Alerts
         env:
           RUN_MODE: ${{ github.event.inputs.run_mode || 'auto' }}
           # 推播密鑰（請設在 Settings → Secrets and variables → Actions → Secrets）
@@ -50,19 +54,26 @@ jobs:
           # 選填參數（可設在 Settings → Secrets and variables → Actions → Variables）
           ENABLE_SSF: ${{ vars.ENABLE_SSF || 'true' }}
           ENABLE_MXF: ${{ vars.ENABLE_MXF || 'true' }}
+          ENABLE_DIV: ${{ vars.ENABLE_DIV || 'true' }}
           SSF_MODE: ${{ vars.SSF_MODE || 'dynamic' }}
           SSF_PRESET: ${{ vars.SSF_PRESET || 'v4_freq' }}
           SSF_CUSTOM_TICKERS: ${{ vars.SSF_CUSTOM_TICKERS || '' }}
           MXF_MARKET: ${{ vars.MXF_MARKET || 'mxf' }}
           MXF_PRESET: ${{ vars.MXF_PRESET || 'v4' }}
           MXF_INCLUDE_NIGHT: ${{ vars.MXF_INCLUDE_NIGHT || 'true' }}
+          DIV_MARKET: ${{ vars.DIV_MARKET || 'tmf' }}
+          DIV_ENGINES: ${{ vars.DIV_ENGINES || 'rsi60,obv30' }}
+          DIV_NOTIFY_WATCH: ${{ vars.DIV_NOTIFY_WATCH || 'true' }}
+          ACCOUNT_CAPITAL_NTD: ${{ vars.ACCOUNT_CAPITAL_NTD || '1400000' }}
           NOTIFY_WATCH: ${{ vars.NOTIFY_WATCH || 'true' }}
           NOTIFY_CLOSE_SUMMARY: ${{ vars.NOTIFY_CLOSE_SUMMARY || 'true' }}
         run: node src/run-alerts.mjs
 
-      - name: Save deduplication state cache
-        if: always() && (github.event.inputs.run_mode == '' || github.event.inputs.run_mode == 'auto')
+      - name: Save deduplication & rolling bar cache
+        if: always() && (github.event.inputs.run_mode == '' || github.event.inputs.run_mode == 'auto' || github.event.inputs.run_mode == 'div_now')
         uses: actions/cache/save@v4
         with:
-          path: state/sent-cache.json
-          key: alert-dedup-v1-${{ github.run_id }}
+          path: |
+            state/sent-cache.json
+            state/div-bars-cache.json
+          key: alert-dedup-v2-${{ github.run_id }}

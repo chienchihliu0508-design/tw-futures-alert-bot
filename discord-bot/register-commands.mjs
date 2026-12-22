@@ -70,6 +70,34 @@ const commands = [
       },
     ],
   },
+  {
+    name: "div",
+    description: "查詢微台/小台/大台 60m RSI 底背離 2R 與 30m OBV 頸線突破訊號及 NT$140 萬口數試算",
+    options: [
+      {
+        name: "market",
+        description: "選填：契約別（預設微台指 TMF）",
+        type: 3,
+        required: false,
+        choices: [
+          { name: "微台指 TMF (預設)", value: "tmf" },
+          { name: "小台指 MXF", value: "mxf" },
+          { name: "大台指 TXF", value: "txf" },
+        ],
+      },
+      {
+        name: "engine",
+        description: "選填：背離引擎模式（預設雙引擎 Bal_TMF60）",
+        type: 3,
+        required: false,
+        choices: [
+          { name: "雙引擎 60m RSI + 30m OBV (0.5%R / 35%上限)", value: "rsi60,obv30" },
+          { name: "極簡單引擎 60m RSI Immediate 2R (0.75%R / 40%上限)", value: "rsi60" },
+          { name: "單看 30m OBV Neckline BOS (0.5%R / 35%上限)", value: "obv30" },
+        ],
+      },
+    ],
+  },
 ]
 
 const url = `https://discord.com/api/v10/applications/${appId}/commands`

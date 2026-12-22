@@ -6,6 +6,9 @@ import {
   pruneSentKeys,
 } from "./notify.mjs"
 import {
+  buildDivSignalPayload,
+  buildDivSummaryPayload,
+  buildDivWatchPayload,
   buildMXFSignalPayload,
   buildMXFSummaryPayload,
   buildMXFWatchPayload,
@@ -16,6 +19,7 @@ import {
 } from "./formatters.mjs"
 import { runSSFScan } from "./scan-ssf.mjs"
 import { runMXFScan } from "./scan-mxf.mjs"
+import { runDivergenceScan } from "./scan-divergence.mjs"
 import {
   DEFAULT_CAPITAL_NTD,
   DEFAULT_RISK_PCT,
@@ -23,6 +27,7 @@ import {
 } from "./risk-sizing.mjs"
 
 const STATE_FILE = path.resolve(process.cwd(), "state/sent-cache.json")
+const DIV_BARS_FILE = path.resolve(process.cwd(), "state/div-bars-cache.json")
 
 function envBool(name, fallback) {
   const raw = process.env[name]
@@ -51,6 +56,19 @@ function loadDedupState() {
 function saveDedupState(state) {
   fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true })
   fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2))
+}
+
+function loadDivBarsStore() {
+  try {
+    return JSON.parse(fs.readFileSync(DIV_BARS_FILE, "utf8")) || {}
+  } catch {
+    return {}
+  }
+}
+
+function saveDivBarsStore(store) {
+  fs.mkdirSync(path.dirname(DIV_BARS_FILE), { recursive: true })
+  fs.writeFileSync(DIV_BARS_FILE, JSON.stringify(store))
 }
 
 function isSSFMarketWindow(clock) {
@@ -88,12 +106,18 @@ async function main() {
   const cfg = {
     enableSSF: envBool("ENABLE_SSF", true),
     enableMXF: envBool("ENABLE_MXF", true),
+    enableDiv: envBool("ENABLE_DIV", true),
     ssfMode: (process.env.SSF_MODE || "dynamic").trim().toLowerCase() === "core" ? "core" : "dynamic",
     ssfPreset: (process.env.SSF_PRESET || "v4_freq").trim().toLowerCase(),
     ssfCustom: (process.env.SSF_CUSTOM_TICKERS || "").trim(),
     mxfMarket: (process.env.MXF_MARKET || "mxf").trim().toLowerCase(),
     mxfPreset: (process.env.MXF_PRESET || "v4").trim().toLowerCase(),
     mxfIncludeNight: envBool("MXF_INCLUDE_NIGHT", true),
+    divMarket: (process.env.DIV_MARKET || "tmf").trim().toLowerCase(),
+    divEngines: (process.env.DIV_ENGINES || "rsi60,obv30").trim().toLowerCase(),
+    divRsiRiskPct: envPositiveNum("DIV_RSI_RISK_PCT", 0),
+    divObvRiskPct: envPositiveNum("DIV_OBV_RISK_PCT", 0),
+    divNotifyWatch: envBool("DIV_NOTIFY_WATCH", true),
     notifyWatch: envBool("NOTIFY_WATCH", true),
     notifyCloseSummary: envBool("NOTIFY_CLOSE_SUMMARY", true),
     capitalNtd: envPositiveNum("ACCOUNT_CAPITAL_NTD", DEFAULT_CAPITAL_NTD),
@@ -104,6 +128,48 @@ async function main() {
   const hasDiscord = Boolean(creds.discordWebhookUrl)
   const hasTelegram = Boolean(creds.telegramBotToken && creds.telegramChatId)
   console.log(`[alert-bot] Taipei: ${clock.iso} | mode=${runMode} | Discord=${hasDiscord} | Telegram=${hasTelegram}`)
+
+  // 0. Local Dry-Run for Divergence Scanner (no webhook required)
+  if (runMode === "div_dry") {
+    const divStore = loadDivBarsStore()
+    const divData = await runDivergenceScan({
+      market: cfg.divMarket,
+      engines: cfg.divEngines,
+      capitalNtd: cfg.capitalNtd,
+      rsiRiskPct: cfg.divRsiRiskPct || undefined,
+      obvRiskPct: cfg.divObvRiskPct || undefined,
+      storedState: divStore[cfg.divMarket] || null,
+    })
+    divStore[cfg.divMarket] = divData.nextStoredState
+    saveDivBarsStore(divStore)
+    const summaryPayload = buildDivSummaryPayload(divData)
+    console.log(JSON.stringify({
+      scannedAt: divData.scannedAt,
+      market: divData.market,
+      liveQuote: divData.liveQuote,
+      barsMeta: divData.barsMeta,
+      rsi60: divData.engines.rsi60 ? {
+        verdict: divData.engines.rsi60.verdict,
+        verdictTitle: divData.engines.rsi60.verdictTitle,
+        latestBar: divData.engines.rsi60.latestBar?.label,
+        indicators: divData.engines.rsi60.indicators,
+        tradePlan: divData.engines.rsi60.tradePlan,
+        riskPlan: divData.engines.rsi60.riskPlan,
+        recentEvents: divData.engines.rsi60.recentEvents?.slice(0, 3),
+      } : null,
+      obv30: divData.engines.obv30 ? {
+        verdict: divData.engines.obv30.verdict,
+        verdictTitle: divData.engines.obv30.verdictTitle,
+        latestBar: divData.engines.obv30.latestBar?.label,
+        indicators: divData.engines.obv30.indicators,
+        tradePlan: divData.engines.obv30.tradePlan,
+        riskPlan: divData.engines.obv30.riskPlan,
+        recentEvents: divData.engines.obv30.recentEvents?.slice(0, 3),
+      } : null,
+      discordPreviewTitle: summaryPayload.discordEmbeds?.[0]?.title,
+    }, null, 2))
+    return
+  }
 
   if (!hasDiscord && !hasTelegram) {
     console.log("[alert-bot] 尚未設定 DISCORD_WEBHOOK_URL 或 TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID，本次不發送推播。")
@@ -117,6 +183,7 @@ async function main() {
   const configSummary = [
     cfg.enableSSF ? `個股期貨(${cfg.ssfMode}/${cfg.ssfPreset}${cfg.ssfCustom ? `/自選:${cfg.ssfCustom}` : ""})` : "個股期貨(關)",
     cfg.enableMXF ? `台指15m(${cfg.mxfMarket.toUpperCase()}/${cfg.mxfPreset.toUpperCase()}${cfg.mxfIncludeNight ? "/含夜盤" : "/僅日盤"})` : "台指15m(關)",
+    cfg.enableDiv ? `背離子倉(${cfg.divMarket.toUpperCase()}/${cfg.divEngines})` : "背離子倉(關)",
     `風控預算(本金NT$${cfg.capitalNtd.toLocaleString()}/${(cfg.riskPct * 100).toFixed(2)}%)`,
   ].join(" ｜ ")
 
@@ -126,6 +193,25 @@ async function main() {
     const res = await dispatchAlerts(creds, payload, "台股期貨雙站掃描機器人")
     console.log("[alert-bot] test dispatch:", JSON.stringify(res))
     if (!res.anySuccess) process.exitCode = 1
+    return
+  }
+
+  // 1B. Manual Live Divergence Push
+  if (runMode === "div_now") {
+    const divStore = loadDivBarsStore()
+    const divData = await runDivergenceScan({
+      market: cfg.divMarket,
+      engines: cfg.divEngines,
+      capitalNtd: cfg.capitalNtd,
+      rsiRiskPct: cfg.divRsiRiskPct || undefined,
+      obvRiskPct: cfg.divObvRiskPct || undefined,
+      storedState: divStore[cfg.divMarket] || null,
+    })
+    divStore[cfg.divMarket] = divData.nextStoredState
+    saveDivBarsStore(divStore)
+    const payload = buildDivSummaryPayload(divData, "📡 【手動即時掃描】微台背離子倉（60m RSI + 30m OBV）")
+    const res = await dispatchAlerts(creds, payload, "微台指背離量化掃描機器人")
+    console.log("[alert-bot] DIV div_now:", JSON.stringify({ rsi: divData.engines.rsi60?.verdict, obv: divData.engines.obv30?.verdict, res }))
     return
   }
 
@@ -153,6 +239,22 @@ async function main() {
       const payload = buildMXFSummaryPayload(mxfData, "📡 【手動即時盤面摘要】小台指 15 分 K")
       const res = await dispatchAlerts(creds, payload, "小台指 MXF 15m V4 掃描機器人")
       console.log("[alert-bot] MXF summary_now:", JSON.stringify({ verdict: mxfData.scan?.verdict, res }))
+    }
+    if (cfg.enableDiv) {
+      const divStore = loadDivBarsStore()
+      const divData = await runDivergenceScan({
+        market: cfg.divMarket,
+        engines: cfg.divEngines,
+        capitalNtd: cfg.capitalNtd,
+        rsiRiskPct: cfg.divRsiRiskPct || undefined,
+        obvRiskPct: cfg.divObvRiskPct || undefined,
+        storedState: divStore[cfg.divMarket] || null,
+      })
+      divStore[cfg.divMarket] = divData.nextStoredState
+      saveDivBarsStore(divStore)
+      const payload = buildDivSummaryPayload(divData, "📡 【手動即時盤況】微台背離子倉（60m RSI + 30m OBV）")
+      const res = await dispatchAlerts(creds, payload, "微台指背離量化掃描機器人")
+      console.log("[alert-bot] DIV summary_now:", JSON.stringify({ rsi: divData.engines.rsi60?.verdict, obv: divData.engines.obv30?.verdict, res }))
     }
     return
   }
@@ -301,6 +403,84 @@ async function main() {
     }
   } else if (cfg.enableMXF) {
     console.log(`[alert-bot] MXF skipped (off-hours ${clock.hmStr} TPE)`)
+  }
+
+  // --- C. Causal Divergence Engines (60m RSI Immediate_2R + 30m OBV Neckline_BOS) ---
+  if (cfg.enableDiv && mxfSess.active) {
+    try {
+      const divStore = loadDivBarsStore()
+      const divData = await runDivergenceScan({
+        market: cfg.divMarket,
+        engines: cfg.divEngines,
+        capitalNtd: cfg.capitalNtd,
+        rsiRiskPct: cfg.divRsiRiskPct || undefined,
+        obvRiskPct: cfg.divObvRiskPct || undefined,
+        storedState: divStore[cfg.divMarket] || null,
+      })
+      divStore[cfg.divMarket] = divData.nextStoredState
+      saveDivBarsStore(divStore)
+
+      const mktKey = cfg.divMarket.toUpperCase()
+      const rsi = divData.engines?.rsi60
+      const obv = divData.engines?.obv30
+      console.log(
+        `[alert-bot] DIV (${mktKey}/${mxfSess.session}) scanned: rsi60=${rsi?.verdict || "OFF"} (${divData.barsMeta.closed60m} bars) | obv30=${obv?.verdict || "OFF"} (${divData.barsMeta.closed30m} bars)`
+      )
+
+      // 1. 60m RSI(14) Immediate_2R Long Signal
+      if (rsi?.verdict === "LONG_SIGNAL") {
+        if (!cfg.allowLockedAlerts && rsi.riskPlan?.riskLocked) {
+          console.log(`[alert-bot] DIV RSI60 suppressed locked signal: ${rsi.riskPlan.lockReason}`)
+        } else {
+          const sigKey = `DIV|${mktKey}|RSI60|${rsi.signalEvent?.confirmBar?.label || rsi.latestBar?.label}|LONG_SIGNAL`
+          if (!state.sentKeys[sigKey]) {
+            const payload = buildDivSignalPayload(
+              divData,
+              "rsi60",
+              mxfSess.session === "night"
+                ? "🚨 【夜盤 60m RSI 底背離做多】Immediate 2R（微台子倉）"
+                : "🚨 【日盤 60m RSI 底背離做多】Immediate 2R（微台子倉）"
+            )
+            const res = await dispatchAlerts(creds, payload, "微台指背離量化掃描機器人")
+            console.log("[alert-bot] DIV RSI60 dispatch:", JSON.stringify(res))
+            if (res.anySuccess) state.sentKeys[sigKey] = nowIso
+          }
+        }
+      }
+
+      // 2. 30m OBV Neckline_BOS_Trail Breakout Signal or Armed Watch
+      if (obv?.verdict === "LONG_BOS_SIGNAL") {
+        if (!cfg.allowLockedAlerts && obv.riskPlan?.riskLocked) {
+          console.log(`[alert-bot] DIV OBV30 suppressed locked signal: ${obv.riskPlan.lockReason}`)
+        } else {
+          const sigKey = `DIV|${mktKey}|OBV30|${obv.latestBar?.label}|LONG_BOS_SIGNAL`
+          if (!state.sentKeys[sigKey]) {
+            const payload = buildDivSignalPayload(
+              divData,
+              "obv30",
+              mxfSess.session === "night"
+                ? "🚨 【夜盤 30m OBV 頸線突破做多】Neckline BOS（微台子倉）"
+                : "🚨 【日盤 30m OBV 頸線突破做多】Neckline BOS（微台子倉）"
+            )
+            const res = await dispatchAlerts(creds, payload, "微台指背離量化掃描機器人")
+            console.log("[alert-bot] DIV OBV30 dispatch:", JSON.stringify(res))
+            if (res.anySuccess) state.sentKeys[sigKey] = nowIso
+          }
+        }
+      } else if (obv?.verdict === "ARMED_BOS_WATCH" && cfg.divNotifyWatch) {
+        const watchKey = `DIV|${mktKey}|OBV30|${obv.signalEvent?.confirmBar?.label}|ARMED_BOS_WATCH`
+        if (!state.sentKeys[watchKey]) {
+          const payload = buildDivWatchPayload(divData)
+          const res = await dispatchAlerts(creds, payload, "微台指背離量化掃描機器人")
+          console.log("[alert-bot] DIV OBV30 armed watch dispatch:", JSON.stringify(res))
+          if (res.anySuccess) state.sentKeys[watchKey] = nowIso
+        }
+      }
+    } catch (err) {
+      console.error("[alert-bot] DIV scan error:", err?.message || err)
+    }
+  } else if (cfg.enableDiv) {
+    console.log(`[alert-bot] DIV skipped (off-hours ${clock.hmStr} TPE)`)
   }
 
   state.lastRunAt = clock.iso

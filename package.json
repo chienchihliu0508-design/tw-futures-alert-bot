@@ -8,6 +8,8 @@
     "scan": "node src/run-alerts.mjs",
     "test-push": "RUN_MODE=test node src/run-alerts.mjs",
     "summary-now": "RUN_MODE=summary_now node src/run-alerts.mjs",
+    "div-now": "RUN_MODE=div_now node src/run-alerts.mjs",
+    "div-dry": "RUN_MODE=div_dry node src/run-alerts.mjs",
     "test": "node --test tests/*.test.mjs"
   }
 }

@@ -53,13 +53,26 @@
 | `NOTIFY_WATCH` | `true` | `true` 同時推播「波動壓縮蓄勢」觀察 |
 | `NOTIFY_CLOSE_SUMMARY` | `true` | `true` 每日 13:15 固定發送尾盤確認摘要 |
 | `ENABLE_SSF` / `ENABLE_MXF` | `true` | 可個別開關個股期貨或小台指推播 |
+| `ENABLE_DIV` | `true` | 開關「微台指背離子倉（60m RSI Immediate 2R ＋ 30m OBV 頸線突破）」定時掃描 |
+| `DIV_MARKET` | `tmf` | 背離子倉契約別（預設 `tmf` 微台指，亦可設 `mxf` / `txf`） |
+| `DIV_ENGINES` | `rsi60,obv30` | `rsi60,obv30`（雙引擎 `Bal_TMF60`：0.5%R / 35%上限）或 `rsi60`（極簡單引擎 `Bal_TMF50`：0.75%R / 40%上限） |
+| `DIV_NOTIFY_WATCH` | `true` | `true` 在 30m OBV 確認底背離後推播「頸線 Stop-Buy 待突破」提醒 |
+| `ACCOUNT_CAPITAL_NTD` | `1400000` | 帳戶本金（NT$），自動換算含費稅滑價（TMF 9.2pt）之建議口數與 0 口風控鎖 |
+
+### Discord 斜線指令
+- `/q <名稱或代號>`：個股期貨或指數期貨統一速查
+- `/ssf <代號>`：個股／ETF 期貨日 K V4 查詢
+- `/mxf [mxf|tmf|txf]`：台指 15m V4 查詢
+- **`/div [tmf|mxf|txf] [engine]`**：即時查詢 **60m RSI(14) 底背離 2R** 與 **30m OBV 頸線突破 Trail** 狀態、停損 `p0`、OCO `+2R` 目標與 NT$140 萬建議微台口數
 
 ---
 
 ### 步驟 3：一鍵測試手機有沒有收到通知
 
-1. 前往本儲存庫的 **Actions** 分頁 → 點左側 **TW Futures V4 Alert Scanner (SSF + MXF)**
+1. 前往本儲存庫的 **Actions** 分頁 → 點左側 **TW Futures V4 Alert Scanner (Manual Test / Backup)**
 2. 點右側 **Run workflow** → 選擇：
    - `test`：立即發送一則「連線測試成功」卡片到你的 Discord / Telegram
-   - `summary_now`：立刻執行一次即時掃描並把目前的個股期貨＋小台指盤況推到手機！
-3. 手機跳出通知就代表全部設定完成，之後每 15 分鐘與 13:15 都會自動在雲端執行。
+   - `summary_now`：立刻執行一次即時掃描並把個股期貨＋小台指＋微台背離盤況推到手機
+   - `div_now`：單獨立即推播微台背離子倉即時盤況（本地亦可執行 `npm run div-dry` 乾跑檢視）
+3. 手機跳出通知就代表全部設定完成，之後每 15 分鐘與 13:15 都會自動在雲端執行（Cloudflare Workers Cron）。
+

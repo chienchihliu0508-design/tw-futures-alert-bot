@@ -107,12 +107,17 @@ jobs:
           RAW_CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ENABLE_SSF: ${{ vars.ENABLE_SSF || 'true' }}
           ENABLE_MXF: ${{ vars.ENABLE_MXF || 'true' }}
+          ENABLE_DIV: ${{ vars.ENABLE_DIV || 'true' }}
           SSF_MODE: ${{ vars.SSF_MODE || 'dynamic' }}
           SSF_PRESET: ${{ vars.SSF_PRESET || 'v4_freq' }}
           SSF_CUSTOM_TICKERS: ${{ vars.SSF_CUSTOM_TICKERS || '' }}
           MXF_MARKET: ${{ vars.MXF_MARKET || 'mxf' }}
           MXF_PRESET: ${{ vars.MXF_PRESET || 'v4' }}
           MXF_INCLUDE_NIGHT: ${{ vars.MXF_INCLUDE_NIGHT || 'true' }}
+          DIV_MARKET: ${{ vars.DIV_MARKET || 'tmf' }}
+          DIV_ENGINES: ${{ vars.DIV_ENGINES || 'rsi60,obv30' }}
+          DIV_NOTIFY_WATCH: ${{ vars.DIV_NOTIFY_WATCH || 'true' }}
+          ACCOUNT_CAPITAL_NTD: ${{ vars.ACCOUNT_CAPITAL_NTD || '1400000' }}
           NOTIFY_WATCH: ${{ vars.NOTIFY_WATCH || 'true' }}
           NOTIFY_CLOSE_SUMMARY: ${{ vars.NOTIFY_CLOSE_SUMMARY || 'true' }}
         run: |
@@ -124,12 +129,17 @@ jobs:
           npx -y wrangler@latest deploy --config discord-bot/wrangler.toml \
             --var "ENABLE_SSF:${ENABLE_SSF}" \
             --var "ENABLE_MXF:${ENABLE_MXF}" \
+            --var "ENABLE_DIV:${ENABLE_DIV}" \
             --var "SSF_MODE:${SSF_MODE}" \
             --var "SSF_PRESET:${SSF_PRESET}" \
             --var "SSF_CUSTOM_TICKERS:${SSF_CUSTOM_TICKERS}" \
             --var "MXF_MARKET:${MXF_MARKET}" \
             --var "MXF_PRESET:${MXF_PRESET}" \
             --var "MXF_INCLUDE_NIGHT:${MXF_INCLUDE_NIGHT}" \
+            --var "DIV_MARKET:${DIV_MARKET}" \
+            --var "DIV_ENGINES:${DIV_ENGINES}" \
+            --var "DIV_NOTIFY_WATCH:${DIV_NOTIFY_WATCH}" \
+            --var "ACCOUNT_CAPITAL_NTD:${ACCOUNT_CAPITAL_NTD}" \
             --var "NOTIFY_WATCH:${NOTIFY_WATCH}" \
             --var "NOTIFY_CLOSE_SUMMARY:${NOTIFY_CLOSE_SUMMARY}"
 
