@@ -486,12 +486,179 @@ export function computeHorizonHysteresis(closes, win, k = BB_K) {
   return { win, k, ma, sd, up, dn, state, flips };
 }
 
+export const CAPITAL_MIN_NTD = 100_000;
+export const CAPITAL_MAX_NTD = 500_000_000;
+export const RISK_PCT_MIN = 0.002; // 0.2%
+export const RISK_PCT_MAX = 0.05;  // 5.0%
+
+/**
+ * Strict validation for capital & riskPct (used by both API handler and scanner core).
+ * Omitted (undefined / null) uses safe defaults; explicit empty/0/negative/NaN/out-of-range is REJECTED.
+ */
+export function validateRiskParams({ capital, riskPct } = {}) {
+  let capitalNtd = DEFAULT_CAPITAL_NTD;
+  if (capital !== undefined && capital !== null) {
+    const rawCap = typeof capital === "string" ? capital.trim() : capital;
+    if (rawCap === "") {
+      return { ok: false, error: "帳戶本金不可空白（需介於 NT$100,000 ～ NT$500,000,000）。" };
+    }
+    const n = Number(rawCap);
+    if (!Number.isFinite(n) || n <= 0) {
+      return { ok: false, error: `帳戶本金無效（輸入：${rawCap}），禁止以 0 或負數送出。` };
+    }
+    if (n < CAPITAL_MIN_NTD || n > CAPITAL_MAX_NTD) {
+      return {
+        ok: false,
+        error: `帳戶本金超出允許範圍（需介於 NT$${CAPITAL_MIN_NTD.toLocaleString()} ～ NT$${CAPITAL_MAX_NTD.toLocaleString()}）。`,
+      };
+    }
+    capitalNtd = n;
+  }
+
+  let resolvedRiskPct = 0.01;
+  if (riskPct !== undefined && riskPct !== null) {
+    const rawRisk = typeof riskPct === "string" ? riskPct.trim() : riskPct;
+    if (rawRisk === "") {
+      return { ok: false, error: "單筆風險百分比不可空白（需介於 0.2% ～ 5.0%）。" };
+    }
+    const r = Number(rawRisk);
+    if (!Number.isFinite(r) || r <= 0) {
+      return { ok: false, error: `單筆風險比例無效（輸入：${rawRisk}），禁止以 0 或負數送出。` };
+    }
+    if (r < RISK_PCT_MIN - 1e-9 || r > RISK_PCT_MAX + 1e-9) {
+      return {
+        ok: false,
+        error: `單筆風險比例超出允許範圍（需介於 ${(RISK_PCT_MIN * 100).toFixed(1)}% ～ ${(RISK_PCT_MAX * 100).toFixed(1)}%）。`,
+      };
+    }
+    resolvedRiskPct = r;
+  }
+
+  return { ok: true, capitalNtd, riskPct: resolvedRiskPct };
+}
+
+/**
+ * Derive explicit trade contract & execution specification so quote source,
+ * executable contract, multiplier, risk cap, and current action contracts can NEVER be conflated.
+ */
+function buildExecutionSpec({
+  def,
+  quoteSourceCode,
+  activeCount,
+  totalHorizons,
+  verdict,
+  riskPlan,
+  listedMiniDef = null,
+}) {
+  const isActionableLong = activeCount > 0 && verdict !== "FULL_EXIT";
+
+  if (def.cid === "TX") {
+    const m = /^TXF([A-L]\d-F)$/.exec(String(quoteSourceCode || ""));
+    const tradeCode = m ? `TMF${m[1]}` : "TMF（微型台指近月）";
+    const capContracts = riskPlan?.riskLocked ? 0 : (riskPlan?.maxContracts ?? 0);
+    return {
+      quoteSourceCode: quoteSourceCode || "TX",
+      quoteSourceLabel: `大台指報價 (${quoteSourceCode || "TX"})`,
+      tradeContractCode: tradeCode,
+      tradeContractName: "微型臺指期貨 (TMF)",
+      multiplierLabel: "NT$10 / 點",
+      verified: true,
+      canGenerateOrderText: true,
+      blockOrderReason: null,
+      riskCapContracts: capContracts,
+      actionContracts: isActionableLong ? capContracts : 0,
+      isUsingMiniAlternative: false,
+      unitText: "口微台 (TMF)",
+    };
+  }
+
+  if (!riskPlan?.verified || !riskPlan?.shares) {
+    return {
+      quoteSourceCode: quoteSourceCode || def.cid,
+      quoteSourceLabel: `${def.name} (${quoteSourceCode || def.cid})`,
+      tradeContractCode: null,
+      tradeContractName: null,
+      multiplierLabel: "契約乘數未驗證（可能為除權息調整契約）",
+      verified: false,
+      canGenerateOrderText: false,
+      blockOrderReason: "契約乘數未驗證，禁止產生下單文字",
+      riskCapContracts: 0,
+      actionContracts: 0,
+      isUsingMiniAlternative: false,
+      unitText: "口",
+    };
+  }
+
+  if (!riskPlan.riskLocked) {
+    const shares = riskPlan.shares;
+    const isMini = shares === 100;
+    return {
+      quoteSourceCode: quoteSourceCode || def.cid,
+      quoteSourceLabel: `${def.name} (${quoteSourceCode || def.cid})`,
+      tradeContractCode: quoteSourceCode || def.cid,
+      tradeContractName: `${def.name} (${def.cid})`,
+      multiplierLabel: `${shares.toLocaleString()} 股 / 口`,
+      verified: true,
+      canGenerateOrderText: true,
+      blockOrderReason: null,
+      riskCapContracts: riskPlan.maxContracts,
+      actionContracts: isActionableLong ? riskPlan.maxContracts : 0,
+      isUsingMiniAlternative: false,
+      unitText: isMini ? `口小型 (${def.cid})` : `口 (${def.cid})`,
+    };
+  }
+
+  // Standard contract locked due to risk budget -> only switch to mini if an ACTUAL TAIFEX-listed mini exists
+  if (listedMiniDef && riskPlan.miniEstimate && riskPlan.miniEstimate.maxContracts > 0) {
+    const capContracts = riskPlan.miniEstimate.maxContracts;
+    return {
+      quoteSourceCode: quoteSourceCode || def.cid,
+      quoteSourceLabel: `${def.name} (${quoteSourceCode || def.cid})`,
+      tradeContractCode: listedMiniDef.contractCode || listedMiniDef.cid,
+      tradeContractName: `${listedMiniDef.name} (${listedMiniDef.cid})`,
+      multiplierLabel: "100 股 / 口（期交所掛牌小型股期）",
+      verified: true,
+      canGenerateOrderText: true,
+      blockOrderReason: null,
+      riskCapContracts: capContracts,
+      actionContracts: isActionableLong ? capContracts : 0,
+      isUsingMiniAlternative: true,
+      unitText: `口小型 (${listedMiniDef.cid})`,
+    };
+  }
+
+  return {
+    quoteSourceCode: quoteSourceCode || def.cid,
+    quoteSourceLabel: `${def.name} (${quoteSourceCode || def.cid})`,
+    tradeContractCode: quoteSourceCode || def.cid,
+    tradeContractName: `${def.name} (${def.cid})`,
+    multiplierLabel: `${riskPlan.shares.toLocaleString()} 股 / 口`,
+    verified: true,
+    canGenerateOrderText: true,
+    blockOrderReason: null,
+    riskCapContracts: 0,
+    actionContracts: 0,
+    isUsingMiniAlternative: false,
+    unitText: `口 (${def.cid})`,
+  };
+}
+
 /**
  * Analyze a single SSF (or TX) with Multi-Horizon BB Hysteresis (20/50/100, ±1σ) & Single BB(20, ±1σ).
  */
 export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rolloverCount = 0) {
   const strategy = opts.strategy === "bb20_lo" ? "bb20_lo" : "bb_multi_lo";
   const horizons = strategy === "bb20_lo" ? [20] : BB_HORIZONS;
+  const riskCheck = validateRiskParams({
+    capital: opts.capitalNtd,
+    riskPct: opts.riskPct,
+  });
+  if (!riskCheck.ok) {
+    throw new RangeError(riskCheck.error);
+  }
+  const { capitalNtd, riskPct } = riskCheck;
+  const listedMiniDef = opts.listedMiniDef ?? null;
+
   const n = bars.length;
   const closes = bars.map((b) => b.close);
   const volumes = bars.map((b) => b.volume);
@@ -534,8 +701,8 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
       ma: maVal,
       upper: upVal,
       lower: dnVal,
-      distToUpPct, // positive => still below +1σ
-      distToDnPct, // positive => still above -1σ (safety buffer)
+      distToUpPct,
+      distToDnPct,
     };
   });
 
@@ -545,7 +712,6 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
   const newBuys = horizonCards.filter((h) => h.flip === "BUY").map((h) => h.win);
   const newExits = horizonCards.filter((h) => h.flip === "EXIT").map((h) => h.win);
 
-  // Determine nearest trigger prices
   const heldCards = horizonCards.filter((h) => h.state === 1 && h.lower != null);
   const flatCards = horizonCards.filter((h) => h.state === 0 && h.upper != null);
   const nearestExitBand = heldCards.length > 0 ? Math.max(...heldCards.map((h) => h.lower)) : null;
@@ -559,7 +725,6 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
       ? round2(((nearestEntryBand - lastPrice) / lastPrice) * 100)
       : null;
 
-  // Verdict & action priority
   let verdict = "FLAT";
   let actionLabel = "空手觀望";
   let priority = 4;
@@ -588,7 +753,6 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
     priority = 1;
   }
 
-  // Live quote & liquidity checks
   const refPrice = parseNum(liveQ?.CRefPrice) || prevBar.close;
   const diff = round2(lastPrice - refPrice) ?? 0;
   const diffRate = refPrice > 0 ? round2((diff / refPrice) * 100) ?? 0 : 0;
@@ -601,30 +765,26 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
       : null;
   const liquidityWarn = def.cid !== "TX" && (avgVol20 < 200 || (spreadPct !== null && spreadPct > 0.5));
 
-  // Structural stop distance = distance to primary exit band (-1σ of 20D or nearest exit band)
   const refExitPx = nearestExitBand ?? hResults[20].dn[lastIdx] ?? lastPrice * 0.94;
   const stopDist = Math.max(0.05, Math.abs(lastPrice - refExitPx));
   const stopPct = round2((stopDist / lastPrice) * 100);
 
-  // Contract sizing via existing risk-sizing.mjs (for TX use micro TMF 10 NTD/pt)
   let riskPlan;
   if (def.cid === "TX") {
-    const cap = Number(opts.capitalNtd) > 0 ? Number(opts.capitalNtd) : DEFAULT_CAPITAL_NTD;
-    const rp = Number(opts.riskPct) > 0 ? Number(opts.riskPct) : DEFAULT_RISK_PCT;
-    const budget = Math.round(cap * rp);
-    const tmfRisk = Math.round(stopDist * 10 + 100); // 10 NTD/pt + ~100 NTD friction
+    const budget = Math.round(capitalNtd * riskPct);
+    const tmfRisk = Math.round(stopDist * 10 + 100);
     const maxContracts = tmfRisk > 0 ? Math.floor(budget / tmfRisk) : 0;
     riskPlan = {
       verified: true,
       shares: 10,
       unitLabel: "口微台(TMF)",
-      capitalNtd: Math.round(cap),
-      riskPct: rp,
+      capitalNtd: Math.round(capitalNtd),
+      riskPct,
       riskBudgetNtd: budget,
       riskPerContractNtd: tmfRisk,
       maxContracts,
       riskLocked: maxContracts <= 0,
-      lockReason: maxContracts <= 0 ? `單口結構風險 NT$${tmfRisk.toLocaleString()} 超過預算 NT$${budget.toLocaleString()}` : null,
+      lockReason: maxContracts <= 0 ? `單口微台結構風險 NT$${tmfRisk.toLocaleString()} 超過預算 NT$${budget.toLocaleString()}` : null,
     };
   } else {
     const spec = inferSSFContractSpec({
@@ -642,11 +802,11 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
       spreadPct,
       officialRegistryVerified: verified,
       registryVerified: verified,
-      capitalNtd: opts.capitalNtd ?? DEFAULT_CAPITAL_NTD,
-      riskPct: opts.riskPct ?? DEFAULT_RISK_PCT,
+      capitalNtd,
+      riskPct,
     });
-    // Also provide mini 100-share estimate if standard contract is too large
-    if (shares === 2000 && riskPlan.riskLocked) {
+    // Only offer mini 100-share alternative when an actual TAIFEX-listed mini contract exists for this underlying!
+    if (shares === 2000 && riskPlan.riskLocked && listedMiniDef) {
       const miniPlan = computeSSFRiskPlan({
         entryPrice: lastPrice,
         stopDist,
@@ -654,10 +814,13 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
         spreadPct,
         officialRegistryVerified: true,
         registryVerified: true,
-        capitalNtd: opts.capitalNtd ?? DEFAULT_CAPITAL_NTD,
-        riskPct: opts.riskPct ?? DEFAULT_RISK_PCT,
+        capitalNtd,
+        riskPct,
       });
       riskPlan.miniEstimate = {
+        cid: listedMiniDef.cid,
+        name: listedMiniDef.name,
+        contractCode: listedMiniDef.contractCode || listedMiniDef.cid,
         shares: 100,
         riskPerContractNtd: miniPlan.riskPerContractNtd,
         maxContracts: miniPlan.maxContracts,
@@ -665,7 +828,17 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
     }
   }
 
-  // Recent flip events (last 20 trading days)
+  const quoteSourceCode = liveQ?.SymbolID ?? def.cid;
+  const executionSpec = buildExecutionSpec({
+    def,
+    quoteSourceCode,
+    activeCount,
+    totalHorizons,
+    verdict,
+    riskPlan,
+    listedMiniDef,
+  });
+
   const recentFlips = [];
   const lookStart = Math.max(20, n - 20);
   for (let i = lookStart; i < n; i++) {
@@ -686,7 +859,6 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
     }
   }
 
-  // Chart payload (last 85 trading days for crisp web visualization)
   const chartStart = Math.max(0, n - 85);
   const chartBars = [];
   for (let i = chartStart; i < n; i++) {
@@ -714,7 +886,7 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
 
   return {
     cid: def.cid,
-    contractCode: liveQ?.SymbolID ?? def.cid,
+    contractCode: quoteSourceCode,
     stockId: def.stockId,
     name: def.name,
     sector: def.sector,
@@ -753,9 +925,41 @@ export function analyzeBBHysteresis(def, bars, liveQ, spotQ, opts = {}, rollover
     stopDist: round2(stopDist),
     stopPct,
     riskPlan,
+    executionSpec,
+    sameUnderlyingGroup: null,
     recentFlips,
     chartBars,
   };
+}
+
+/**
+ * Group scanned items sharing the same underlying stockId (e.g. CDF + QFF both map to 2330)
+ * and annotate each affected item with sameUnderlyingGroup so risk budgets are aggregated.
+ */
+export function tagDuplicateUnderlyingGroups(items) {
+  const byStockId = new Map();
+  for (const it of items) {
+    it.sameUnderlyingGroup = null;
+    if (!it.stockId || it.stockId === "TAIEX") continue;
+    const arr = byStockId.get(it.stockId) ?? [];
+    arr.push(it);
+    byStockId.set(it.stockId, arr);
+  }
+  const duplicateUnderlyingGroups = [];
+  for (const [stockId, grp] of byStockId.entries()) {
+    if (grp.length < 2) continue;
+    const summary = {
+      stockId,
+      cids: grp.map((x) => x.cid),
+      names: grp.map((x) => x.name),
+      warning: `同標的 ${stockId} 同時列出 ${grp.map((x) => `${x.name}(${x.cid})`).join(" 與 ")}，請合併計算單一標的風險預算，切勿重複進場。`,
+    };
+    duplicateUnderlyingGroups.push(summary);
+    for (const it of grp) {
+      it.sameUnderlyingGroup = summary;
+    }
+  }
+  return duplicateUnderlyingGroups;
 }
 
 /**
@@ -765,14 +969,15 @@ export async function runBBScan(opts = {}) {
   const mode = opts.mode === "dynamic" ? "dynamic" : opts.mode === "custom_only" ? "custom_only" : "core";
   const strategy = opts.strategy === "bb20_lo" ? "bb20_lo" : "bb_multi_lo";
   const rawCustom = String(opts.rawCustom || "");
-  const capitalNtd =
-    Number.isFinite(Number(opts.capitalNtd)) && Number(opts.capitalNtd) > 0
-      ? Number(opts.capitalNtd)
-      : DEFAULT_CAPITAL_NTD;
-  const riskPct =
-    Number.isFinite(Number(opts.riskPct)) && Number(opts.riskPct) > 0
-      ? Number(opts.riskPct)
-      : 0.01; // 1.0% default structural risk budget for BB swing trades
+
+  const riskCheck = validateRiskParams({
+    capital: opts.capitalNtd,
+    riskPct: opts.riskPct,
+  });
+  if (!riskCheck.ok) {
+    throw new RangeError(riskCheck.error);
+  }
+  const { capitalNtd, riskPct } = riskCheck;
 
   const clock = getTaipeiNow();
   const [liveMap, bulkHist] = await Promise.all([
@@ -781,6 +986,24 @@ export async function runBBScan(opts = {}) {
   ]);
 
   const { spotByCid, frontByCid, cidsByStockId, directory } = liveMap;
+
+  // Map stockId -> actually listed TAIFEX mini contract (100 shares, kindId === "8" or 小型)
+  const miniByStockId = new Map();
+  for (const d of directory) {
+    if (!d.stockId) continue;
+    if (d.defaultShares === 100 && d.officialRegistryVerified) {
+      const prev = miniByStockId.get(d.stockId);
+      if (!prev || d.vol > prev.vol) {
+        miniByStockId.set(d.stockId, {
+          cid: d.cid,
+          name: d.name,
+          vol: d.vol,
+          contractCode: frontByCid.get(d.cid)?.SymbolID ?? d.cid,
+        });
+      }
+    }
+  }
+
   const targetMap = new Map();
   const unresolvedCustom = [];
 
@@ -789,7 +1012,6 @@ export async function runBBScan(opts = {}) {
       targetMap.set(c.cid, { ...c, officialRegistryVerified: true, registryVerified: true });
     }
   } else if (mode === "dynamic") {
-    // Include TX first for market context, then Top 25 liquid SSFs
     targetMap.set("TX", { ...CORE_BY_CID.get("TX"), officialRegistryVerified: true, registryVerified: true });
     let rank = 0;
     for (const d of directory) {
@@ -901,17 +1123,21 @@ export async function runBBScan(opts = {}) {
     const liveQ = frontByCid.get(def.cid);
     const spotQ = spotByCid.get(def.cid);
     const merged = mergeLiveTodayBar(bars, liveQ);
+    const listedMiniDef = def.stockId && def.defaultShares === 2000 ? (miniByStockId.get(def.stockId) ?? null) : null;
     items.push(
       analyzeBBHysteresis(
         def,
         merged,
         liveQ,
         spotQ,
-        { strategy, capitalNtd, riskPct },
+        { strategy, capitalNtd, riskPct, listedMiniDef },
         rolloverCount
       )
     );
   }
+
+  // Detect duplicate underlying stocks (e.g. CDF + QFF both map to 2330) so risk is aggregated
+  const duplicateUnderlyingGroups = tagDuplicateUnderlyingGroups(items);
 
   items.sort((a, b) => {
     if (a.priority !== b.priority) return a.priority - b.priority;
@@ -947,20 +1173,25 @@ export async function runBBScan(opts = {}) {
             id: "bb20_lo",
             name: "BB(20, ±1σ) 單口純多遲滯通道",
             rule: "收盤 > MA20+1σ → 次日開盤進多；收盤 < MA20-1σ → 次日開盤平倉",
-            benchmark10Y: "10年15檔年化 24.2% · Sharpe 1.72 · MDD -12.1%",
-            benchmark3YTaifex: "3年真實期交所年化 27.7% · Sharpe 1.52 · Calmar 1.97",
+            benchmark10Y: "研究揭露（15檔核心權值，含選股倖存者偏差）：10年年化 24.2% · Sh 1.72 · MDD -12.1%",
+            benchmark3YTaifex: "3年期交所合約年化 27.7% · Sh 1.52（歷史參考，非未來保證）",
           }
         : {
             id: "bb_multi_lo",
             name: "BB(20/50/100, ±1σ) 多週期純多遲滯通道",
             rule: "三條通道各自收盤 > +1σ 進多、< -1σ 空手，中間緩衝區不洗盤",
-            benchmark10Y: "10年15檔年化 25.3% · Sharpe 1.69 · MDD -15.5%",
-            benchmark3YTaifex: "3年真實期交所年化 27.7% · Sharpe 1.41 · Calmar 1.59",
+            benchmark10Y: "研究揭露（15檔核心權值，含選股倖存者偏差）：10年年化 25.3% · Sh 1.69 · MDD -15.5%",
+            benchmark3YTaifex: "3年期交所合約年化 27.7% · Sh 1.41（歷史參考，非未來保證）",
           },
-    riskConfig: { capitalNtd, riskPct },
+    riskConfig: {
+      capitalNtd,
+      riskPct,
+      riskBudgetNtd: Math.round(capitalNtd * riskPct),
+    },
     counts,
     resolvedCustomCids,
     unresolvedCustom,
+    duplicateUnderlyingGroups,
     items,
     recentFlips: allRecentFlips,
     catalog: directory.slice(0, 120).map((d) => ({

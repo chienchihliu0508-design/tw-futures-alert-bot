@@ -61,23 +61,23 @@
 
         <div class="control-group control-compact">
           <label class="field-label" for="capitalInput">帳戶本金 (NT$)</label>
-          <input id="capitalInput" type="number" min="100000" step="100000" value="1400000" class="text-input mono" />
+          <input id="capitalInput" type="number" min="100000" max="500000000" step="100000" value="1400000" class="text-input mono" />
         </div>
 
         <div class="control-group control-tiny">
           <label class="field-label" for="riskPctInput">單筆風險 %</label>
-          <input id="riskPctInput" type="number" min="0.2" max="5" step="0.1" value="1.0" class="text-input mono" />
+          <input id="riskPctInput" type="number" min="0.2" max="5.0" step="0.1" value="1.0" class="text-input mono" />
         </div>
       </div>
 
       <div id="strategyNoteBar" class="strategy-note">
         <span id="strategyRuleText">收盤站上 +1σ → 次日開盤進多；收盤跌破 -1σ → 次日開盤平倉；中間 ±1σ 緩衝帶不洗盤。</span>
-        <span id="strategyBenchText" class="mono muted">10年15檔年化 25.3% · Sharpe 1.69 · MDD -15.5%</span>
+        <span id="strategyBenchText" class="mono muted">研究揭露（15檔核心權值，含選股倖存者偏差）：10年年化 25.3% · Sh 1.69 · MDD -15.5%</span>
       </div>
     </section>
 
     <!-- KPI Filter Strip -->
-    <section class="kpi-strip" aria-label="即時訊號統計與篩選">
+    <section id="kpiStrip" class="kpi-strip" aria-label="即時訊號統計與篩選">
       <button type="button" class="kpi-tile is-active" data-filter="ALL" id="filterAll">
         <span class="kpi-label">全部掃描標的</span>
         <strong id="kpiTotal" class="kpi-val mono">—</strong>
@@ -105,14 +105,20 @@
       </button>
     </section>
 
-    <!-- Error / Status Notice -->
+    <!-- Error / Stale / Validation Status Notice -->
     <div id="statusBanner" class="status-banner hidden" role="alert"></div>
 
+    <!-- Duplicate Underlying Exposure Warning -->
+    <div id="dupGroupBanner" class="dup-banner hidden" role="status"></div>
+
     <!-- Main Signal Table -->
-    <section class="table-section" aria-label="即時掃描清單">
+    <section id="tableSection" class="table-section" aria-label="即時掃描清單">
       <div class="section-header">
         <div>
-          <h2 class="section-title">實戰訊號總表</h2>
+          <div class="section-title-row">
+            <h2 class="section-title">實戰訊號總表</h2>
+            <span id="staleBadge" class="tag-stale hidden">資料已過期</span>
+          </div>
           <p class="section-desc">點擊任一列開啟 85 日布林遲滯通道走勢圖、三週期數值與明日開盤下單計畫</p>
         </div>
         <div class="table-meta mono muted" id="tableCountText">讀取期交所即時資料中...</div>
@@ -129,7 +135,7 @@
               <th class="num">進場線 (+1σ)</th>
               <th class="num">退場防線 (-1σ)</th>
               <th class="num">量能 / 價差</th>
-              <th class="num">建議口數</th>
+              <th class="num">本次建議 / 風險上限</th>
             </tr>
           </thead>
           <tbody id="signalTableBody">
@@ -156,14 +162,14 @@
       <div class="panel-box">
         <div class="panel-head">
           <h2 class="section-title">實證數據與每日實戰 SOP</h2>
-          <span class="tag-neutral">已驗證優於 V4</span>
+          <span class="tag-neutral">歷史研究參考</span>
         </div>
         <div class="sop-body">
           <div class="proof-table-wrap">
             <table class="mini-proof-table mono">
               <thead>
                 <tr>
-                  <th>15檔個股期對決（扣成本）</th>
+                  <th>15檔核心權值對決（扣成本）</th>
                   <th class="num">10年年化 / Sh</th>
                   <th class="num">10年 MDD</th>
                   <th class="num">3年期交所實測</th>
@@ -197,10 +203,11 @@
               </tbody>
             </table>
           </div>
+          <p class="disclosure-note">※ 歷史回測揭露：上述 15 檔核心權值股期 10 年績效以現行熱門標的回溯，含事後選股倖存者偏差，僅供策略結構比較與研究參考，不保證未來報酬。</p>
           <ol class="sop-steps">
             <li><strong>13:20 尾盤預警推播</strong>：Discord 提前通知逼近翻轉的標的，確認買賣價差是否 ≤ 0.5% 與 20 日均量 ≥ 200 口。</li>
             <li><strong>14:00 收盤正式確認</strong>：期交所日盤正式結算後，僅以「收盤確認突破 `+1σ` 或跌破 `-1σ`」為準，盤中上下影線一律忽略。</li>
-            <li><strong>次交易日 08:45 開盤執行</strong>：嚴格零未來函數口徑，開盤掛合理限價進出場；高價股單口風險超預算時，一律改用 100 股小型個股期。</li>
+            <li><strong>次交易日 08:45 開盤執行</strong>：嚴格零未來函數口徑，開盤掛合理限價進出場；高價股僅在期交所實際掛牌 100 股小型股期時改用小型契約，同標的請合併計算風險預算。</li>
             <li><strong>每逢第三個星期三結算</strong>：持有部位於結算前一日（週二）尾盤跨月轉倉，確保連續吃滿大波段。</li>
           </ol>
         </div>
@@ -223,6 +230,7 @@
     </div>
 
     <div class="drawer-body">
+      <div id="drawerStaleNotice" class="drawer-stale-notice hidden" role="alert"></div>
       <div id="drawerVerdictBox" class="verdict-banner"></div>
 
       <!-- Interactive Chart -->
@@ -256,6 +264,7 @@
           <h3 class="card-subtitle">實戰風控與執行檢核</h3>
           <button id="copyPlanBtn" type="button" class="btn btn-secondary btn-sm">複製執行筆記</button>
         </div>
+        <p id="copyReasonText" class="copy-reason hidden"></p>
         <div id="drawerPlanList" class="plan-grid mono"></div>
       </div>
     </div>
