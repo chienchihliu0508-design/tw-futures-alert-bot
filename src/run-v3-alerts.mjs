@@ -40,13 +40,13 @@ function saveDedupState(state) {
 
 /**
  * 台灣引擎 ①（日線 MA60）台北時間推播視窗：
- * - open_lock：週一～五 08:45–09:20 TPE
- * - close_confirm：週一～五 13:45–14:35 TPE
+ * - open_lock：週一～五 08:45–11:30 TPE（放寬視窗以容忍 GitHub Actions cron 排隊延遲，靠每日去重鍵保證只推一次）
+ * - close_confirm：週一～五 13:45–17:30 TPE
  */
 export function getTaiwanMA60Window(clock) {
   if (clock.dow < 1 || clock.dow > 5) return null
-  if (clock.totalMin >= 8 * 60 + 45 && clock.totalMin <= 9 * 60 + 20) return "open_lock"
-  if (clock.totalMin >= 13 * 60 + 45 && clock.totalMin <= 14 * 60 + 35) return "close_confirm"
+  if (clock.totalMin >= 8 * 60 + 45 && clock.totalMin <= 11 * 60 + 30) return "open_lock"
+  if (clock.totalMin >= 13 * 60 + 45 && clock.totalMin <= 17 * 60 + 30) return "close_confirm"
   return null
 }
 
@@ -54,6 +54,8 @@ export function getTaiwanMA60Window(clock) {
  * 海外引擎 ②（Dual 4H Globex 18:00 EST 錨定）檢查視窗：
  * 4H 收盤於台北時間 03:00 / 07:00 / 11:00 / 15:00 / 19:00 / 23:00。
  * 週六 06:00 TPE 後至週一 06:55 TPE 為 Globex 休市期，不掃描。
+ * 只要處於 CME 開市期間，一律放行掃描（resample1HToGlobex4H 只讀已收盤 4H K 棒且具 barId 去重，
+ * 可完全容忍 GitHub Actions cron 延遲 40～90 分鐘而不漏單）。
  */
 export function getGlobal4HWindow(clock) {
   // Saturday >= 06:00 TPE or Sunday all day or Monday < 07:00 TPE => CME closed
@@ -61,17 +63,11 @@ export function getGlobal4HWindow(clock) {
   if (clock.dow === 0) return { active: false, isDailyDigest: false }
   if (clock.dow === 1 && clock.totalMin < 7 * 60) return { active: false, isDailyDigest: false }
 
-  const closeHours = [3, 7, 11, 15, 19, 23]
-  const inBarCloseWindow = closeHours.some((h) => {
-    const start = h * 60
-    return clock.totalMin >= start && clock.totalMin <= start + 40
-  })
-
-  // Daily calm digest at 19:00-19:45 TPE (Mon-Fri, right before US evening session)
+  // Daily calm digest at 19:00-22:55 TPE (Mon-Fri, deduped once/day by DIGEST_1900 key)
   const isDailyDigest =
-    clock.dow >= 1 && clock.dow <= 5 && clock.totalMin >= 19 * 60 && clock.totalMin <= 19 * 60 + 45
+    clock.dow >= 1 && clock.dow <= 5 && clock.totalMin >= 19 * 60 && clock.totalMin <= 22 * 60 + 55
 
-  return { active: inBarCloseWindow || isDailyDigest, isDailyDigest }
+  return { active: true, isDailyDigest }
 }
 
 async function main() {
