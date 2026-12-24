@@ -231,13 +231,21 @@ test("Engine 2: Dual 4H 2A breakout, 2B MA60, Swing Prop CFD sizing, and Chandel
   assert.match(payload.discordContent, /MGC 2A: NEW_LONG_ENTRY/)
 })
 
-test("v3.0 schedule windows and test payload", () => {
+test("v3.0 schedule windows (including GitHub Actions cron jitter tolerance) and test payload", () => {
   assert.equal(getTaiwanMA60Window({ dow: 4, totalMin: 8 * 60 + 47 }), "open_lock")
+  assert.equal(getTaiwanMA60Window({ dow: 4, totalMin: 10 * 60 + 15 }), "open_lock")
   assert.equal(getTaiwanMA60Window({ dow: 4, totalMin: 13 * 60 + 47 }), "close_confirm")
+  assert.equal(getTaiwanMA60Window({ dow: 4, totalMin: 15 * 60 + 20 }), "close_confirm")
+  assert.equal(getTaiwanMA60Window({ dow: 4, totalMin: 19 * 60 + 47 }), null)
   assert.equal(getTaiwanMA60Window({ dow: 6, totalMin: 8 * 60 + 47 }), null)
 
   assert.deepEqual(getGlobal4HWindow({ dow: 4, totalMin: 19 * 60 + 5 }), { active: true, isDailyDigest: true })
+  // Real-world GitHub cron delays observed on 2026-12-24: 16:07, 19:47, 23:48 TPE
+  assert.deepEqual(getGlobal4HWindow({ dow: 4, totalMin: 16 * 60 + 7 }), { active: true, isDailyDigest: false })
+  assert.deepEqual(getGlobal4HWindow({ dow: 4, totalMin: 19 * 60 + 47 }), { active: true, isDailyDigest: true })
+  assert.deepEqual(getGlobal4HWindow({ dow: 4, totalMin: 23 * 60 + 48 }), { active: true, isDailyDigest: false })
   assert.deepEqual(getGlobal4HWindow({ dow: 4, totalMin: 7 * 60 + 5 }), { active: true, isDailyDigest: false })
+  assert.deepEqual(getGlobal4HWindow({ dow: 1, totalMin: 6 * 60 + 30 }), { active: false, isDailyDigest: false })
   assert.deepEqual(getGlobal4HWindow({ dow: 0, totalMin: 19 * 60 + 5 }), { active: false, isDailyDigest: false })
   assert.deepEqual(getGlobal4HWindow({ dow: 6, totalMin: 10 * 60 }), { active: false, isDailyDigest: false })
 
