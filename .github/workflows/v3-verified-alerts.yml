@@ -1,0 +1,89 @@
+name: TW & Global v3.0 Verified Alerts (Daily MA60 + Dual 4H MNQ/MGC)
+
+# 僅執行通過 10 年含成本＋2x 滑價壓測＋CI95 > 0（5/5 PASS）的雙核心引擎：
+# ① 台灣微台 TMF 日線 MA60（週一～五 08:47 開盤鎖定 / 13:47 收盤確認 TPE）
+# ② 海外 Dual 4H（MNQ/US100 + MGC/XAUUSD，每 4H 收盤後 5 分鐘掃描：有新訊號即時推播，平時僅於 19:05 TPE 彙整一次）
+on:
+  schedule:
+    # 台灣日盤 08:47 TPE (00:47 UTC) 開盤鎖定 & 13:47 TPE (05:47 UTC) 收盤確認
+    - cron: "47 0 * * 1-5"
+    - cron: "47 5 * * 1-5"
+    # Globex 18:00 EST 錨定 4H 收盤後 5 分鐘（UTC 03:05 / 07:05 / 11:05 / 15:05 / 19:05 / 23:05）
+    # 對應台北時間 11:05 / 15:05 / 19:05 / 23:05 / 03:05 / 07:05
+    - cron: "5 3,7,11,15,19,23 * * 1-5"
+    - cron: "5 23 * * 0"
+  workflow_dispatch:
+    inputs:
+      run_mode:
+        description: "執行模式（summary_now=雙引擎立即健檢｜tw_open_lock=台指開盤鎖損｜tw_close_confirm=台指收盤確認｜global_4h_now=海外4H即時健檢｜test=連線測試）"
+        required: true
+        default: "summary_now"
+        type: choice
+        options:
+          - summary_now
+          - tw_open_lock
+          - tw_close_confirm
+          - global_4h_now
+          - test
+          - auto
+
+concurrency:
+  group: tw-global-v3-verified-alerts
+  cancel-in-progress: false
+
+jobs:
+  scan-and-notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Restore v3.0 deduplication cache
+        uses: actions/cache/restore@v4
+        with:
+          path: state/v3-sent-cache.json
+          key: v3-alert-dedup-${{ github.run_id }}
+          restore-keys: |
+            v3-alert-dedup-
+
+      - name: Run v3.0 Verified Dual-Engine Scanner & Push Alerts
+        env:
+          RUN_MODE: ${{ github.event.inputs.run_mode || 'auto' }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # 引擎 ①：台灣微台 TMF 日線 MA60（9年 PF 2.43 / 10年 R-PF 3.04）
+          ENABLE_TW_MA60: ${{ vars.ENABLE_TW_MA60 || 'true' }}
+          MA60_MARKET: ${{ vars.MA60_MARKET || 'tmf' }}
+          ACCOUNT_CAPITAL_TWD: ${{ vars.ACCOUNT_CAPITAL_TWD || '1000000' }}
+          MAX_LEVERAGE: ${{ vars.MAX_LEVERAGE || '2.0' }}
+          RISK_PCT_PER_TRADE: ${{ vars.RISK_PCT_PER_TRADE || '2.0' }}
+          MA60_ACTIVE_STOP: ${{ vars.MA60_ACTIVE_STOP || '' }}
+          MA60_ACTIVE_ENTRY: ${{ vars.MA60_ACTIVE_ENTRY || '' }}
+          # 引擎 ②：海外 Dual 4H（MNQ/US100 + MGC/XAUUSD · 10年 5/5 PASS）
+          ENABLE_GLOBAL_4H: ${{ vars.ENABLE_GLOBAL_4H || 'true' }}
+          PROP_ACCOUNT_USD: ${{ vars.PROP_ACCOUNT_USD || '100000' }}
+          PROP_RISK_PCT_2A: ${{ vars.PROP_RISK_PCT_2A || '0.5' }}
+          PROP_RISK_PCT_2B: ${{ vars.PROP_RISK_PCT_2B || '0.35' }}
+          GLOBAL_4H_INCLUDE_2B: ${{ vars.GLOBAL_4H_INCLUDE_2B || 'true' }}
+          GLOBAL_4H_NOTIFY_ALL_BARS: ${{ vars.GLOBAL_4H_NOTIFY_ALL_BARS || 'false' }}
+          MNQ_CFD_USD_PER_PT: ${{ vars.MNQ_CFD_USD_PER_PT || '1.0' }}
+          MGC_CFD_USD_PER_PT: ${{ vars.MGC_CFD_USD_PER_PT || '100.0' }}
+          MNQ_ACTIVE_STOP_2A: ${{ vars.MNQ_ACTIVE_STOP_2A || '' }}
+          MGC_ACTIVE_STOP_2A: ${{ vars.MGC_ACTIVE_STOP_2A || '' }}
+          MNQ_ACTIVE_STOP_2B: ${{ vars.MNQ_ACTIVE_STOP_2B || '' }}
+          MGC_ACTIVE_STOP_2B: ${{ vars.MGC_ACTIVE_STOP_2B || '' }}
+        run: node src/run-v3-alerts.mjs
+
+      - name: Save v3.0 deduplication cache
+        if: always() && (github.event.inputs.run_mode == '' || github.event.inputs.run_mode == 'auto')
+        uses: actions/cache/save@v4
+        with:
+          path: state/v3-sent-cache.json
+          key: v3-alert-dedup-${{ github.run_id }}

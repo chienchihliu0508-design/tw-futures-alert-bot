@@ -21,6 +21,9 @@ import {
 import { runSSFScan } from "../src/scan-ssf.mjs"
 import { runMXFScan } from "../src/scan-mxf.mjs"
 import { runDivergenceScan } from "../src/scan-divergence.mjs"
+import { runDailyMA60Scan } from "../src/scan-tx-daily-ma60.mjs"
+import { runGlobal4HScan } from "../src/scan-global-4h.mjs"
+import { buildDailyMA60Payload, buildGlobal4HPayload } from "../src/formatters-v3.mjs"
 
 const SSF_URL = "https://tw-ssf-scanner.netlify.app"
 const MXF_URL = "https://tw-mxf-scanner.netlify.app"
@@ -896,6 +899,55 @@ export async function runScheduledScan(env, nowMs = Date.now()) {
   return summary
 }
 
+function envPosNum(val, fallback) {
+  const n = Number(val)
+  return Number.isFinite(n) && n > 0 ? n : fallback
+}
+
+export async function buildDailyMA60QueryResponse(market = "tmf", env = {}, capitalOverride = null) {
+  const mkt = ["tmf", "mxf", "txf"].includes(String(market || "").toLowerCase())
+    ? String(market).toLowerCase()
+    : "tmf"
+  const capitalTwd =
+    Number.isFinite(Number(capitalOverride)) && Number(capitalOverride) > 0
+      ? Number(capitalOverride)
+      : envPosNum(env.ACCOUNT_CAPITAL_TWD || env.ACCOUNT_CAPITAL_NTD, 1000000)
+  const data = await runDailyMA60Scan({
+    market: mkt,
+    capitalTwd,
+    maxLeverage: envPosNum(env.MAX_LEVERAGE, 2.0),
+    riskPctPerTrade: envPosNum(env.RISK_PCT_PER_TRADE, 2.0),
+    activeStopPrice: String(env.MA60_ACTIVE_STOP || "").trim() || null,
+    activeEntryPrice: String(env.MA60_ACTIVE_ENTRY || "").trim() || null,
+    phase: "close_confirm",
+    allowTaifexLive: true,
+  })
+  const payload = buildDailyMA60Payload(data, `📡 【即時健檢】${data.product.label} 日線 MA60（v3.0 引擎①）`)
+  return { embeds: payload.discordEmbeds }
+}
+
+export async function buildGlobal4HQueryResponse(symbol = "both", env = {}, accountUsdOverride = null) {
+  const sym = String(symbol || "both").trim().toLowerCase()
+  const instruments = sym === "mnq" ? ["mnq"] : sym === "mgc" ? ["mgc"] : ["mnq", "mgc"]
+  const propAccountUsd =
+    Number.isFinite(Number(accountUsdOverride)) && Number(accountUsdOverride) > 0
+      ? Number(accountUsdOverride)
+      : envPosNum(env.PROP_ACCOUNT_USD, 100000)
+  const data = await runGlobal4HScan({
+    instruments,
+    propAccountUsd,
+    riskPct2A: envPosNum(env.PROP_RISK_PCT_2A, 0.5),
+    riskPct2B: envPosNum(env.PROP_RISK_PCT_2B, 0.35),
+    mnqActiveStop2A: String(env.MNQ_ACTIVE_STOP_2A || "").trim() || null,
+    mgcActiveStop2A: String(env.MGC_ACTIVE_STOP_2A || "").trim() || null,
+  })
+  const payload = buildGlobal4HPayload(data, {
+    titleOverride: "📡 【即時健檢】海外 Dual 4H（MNQ/US100 ＋ MGC/XAUUSD · v3.0 引擎②）",
+    includeModel2B: true,
+  })
+  return { embeds: payload.discordEmbeds }
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === "GET") {
@@ -910,11 +962,19 @@ export default {
       return new Response(
         JSON.stringify({
           ok: true,
+          version: "v3.0",
           service: "tw-futures-discord-bot",
           catalogCount: SSF_CATALOG.length,
           cronEnabled: true,
           lastCronRun: lastRun,
-          commands: ["/q <名稱或代號>", "/ssf <代號>", "/mxf [mxf|tmf|txf]", "/div [tmf|mxf|txf] [engine]"],
+          commands: [
+            "/ma60 [tmf|mxf|txf] [capital]",
+            "/g4h [both|mnq|mgc] [account_usd]",
+            "/q <名稱或代號>",
+            "/ssf <代號>",
+            "/mxf [mxf|tmf|txf]",
+            "/div [tmf|mxf|txf] [engine]",
+          ],
         }),
         { headers: { "content-type": "application/json; charset=utf-8" } }
       )
@@ -952,7 +1012,11 @@ export default {
         (async () => {
           try {
             let reply
-            if (cmdName === "q") {
+            if (cmdName === "ma60") {
+              reply = await buildDailyMA60QueryResponse(opts.market || "tmf", env, opts.capital)
+            } else if (cmdName === "g4h") {
+              reply = await buildGlobal4HQueryResponse(opts.symbol || "both", env, opts.account_usd)
+            } else if (cmdName === "q") {
               reply = await buildUnifiedQueryResponse(opts.name, undefined, env)
             } else if (cmdName === "ssf") {
               reply = await buildSSFQueryResponse(opts.code, opts.preset || "v4_freq", env)

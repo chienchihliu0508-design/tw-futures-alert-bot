@@ -98,6 +98,52 @@ const commands = [
       },
     ],
   },
+  {
+    name: "ma60",
+    description: "【v3.0 引擎①】台指期日線 MA60 順勢波段訊號、硬停損與百萬帳戶口數（10年 PF 3.04）",
+    options: [
+      {
+        name: "market",
+        description: "選填：契約別（預設微台指 TMF）",
+        type: 3,
+        required: false,
+        choices: [
+          { name: "微台指 TMF (預設 · 10元/點)", value: "tmf" },
+          { name: "小台指 MXF (50元/點)", value: "mxf" },
+          { name: "大台指 TXF (200元/點)", value: "txf" },
+        ],
+      },
+      {
+        name: "capital",
+        description: "選填：帳戶本金（台幣，預設 1000000）",
+        type: 4,
+        required: false,
+      },
+    ],
+  },
+  {
+    name: "g4h",
+    description: "【v3.0 引擎②】海外 Dual 4H（MNQ/US100 ＋ MGC/XAUUSD）2A突破/2B MA60 與 Swing 手數",
+    options: [
+      {
+        name: "symbol",
+        description: "選填：查詢標的（預設雙商品 MNQ + MGC）",
+        type: 3,
+        required: false,
+        choices: [
+          { name: "雙引擎 MNQ + MGC (預設)", value: "both" },
+          { name: "微型那斯達克 MNQ (US100)", value: "mnq" },
+          { name: "微型黃金 MGC (XAUUSD)", value: "mgc" },
+        ],
+      },
+      {
+        name: "account_usd",
+        description: "選填：Swing Prop 帳戶規模（美元，預設 100000）",
+        type: 4,
+        required: false,
+      },
+    ],
+  },
 ]
 
 const url = `https://discord.com/api/v10/applications/${appId}/commands`
