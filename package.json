@@ -10,6 +10,12 @@
     "summary-now": "RUN_MODE=summary_now node src/run-alerts.mjs",
     "div-now": "RUN_MODE=div_now node src/run-alerts.mjs",
     "div-dry": "RUN_MODE=div_dry node src/run-alerts.mjs",
+    "v3:scan": "node src/run-v3-alerts.mjs",
+    "v3:summary": "RUN_MODE=summary_now node src/run-v3-alerts.mjs",
+    "v3:tw-open": "RUN_MODE=tw_open_lock node src/run-v3-alerts.mjs",
+    "v3:tw-close": "RUN_MODE=tw_close_confirm node src/run-v3-alerts.mjs",
+    "v3:g4h": "RUN_MODE=global_4h_now node src/run-v3-alerts.mjs",
+    "v3:test-push": "RUN_MODE=test node src/run-v3-alerts.mjs",
     "test": "node --test tests/*.test.mjs"
   }
 }
