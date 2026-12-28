@@ -252,3 +252,51 @@ test("v3.0 schedule windows (including GitHub Actions cron jitter tolerance) and
   const testPayload = buildV3TestPayload("2026-12-24 13:30:00 +08:00", "引擎① + 引擎②")
   assert.match(testPayload.telegramHtml, /v3\.0 雙核心實證推播引擎/)
 })
+
+test("MT5 EA (mt5/FTMO_Dual4H_v3.mq5): syntax balance, MQL5 rules, and FTMO safety guardrails", async () => {
+  const fs = await import("node:fs")
+  const path = await import("node:path")
+  const src = fs.readFileSync(path.resolve(process.cwd(), "mt5/FTMO_Dual4H_v3.mq5"), "utf8")
+
+  // 1. Balanced braces and parentheses (stripping line comments and string literals)
+  const stripped = src
+    .replace(/"(?:\\.|[^"\\])*"/g, '""')
+    .replace(/\/\/[^\n]*/g, "")
+  let braces = 0
+  let parens = 0
+  for (const ch of stripped) {
+    if (ch === "{") braces++
+    else if (ch === "}") braces--
+    else if (ch === "(") parens++
+    else if (ch === ")") parens--
+    assert.ok(braces >= 0, "Unmatched closing brace in MQL5")
+    assert.ok(parens >= 0, "Unmatched closing paren in MQL5")
+  }
+  assert.equal(braces, 0, "Braces must be balanced")
+  assert.equal(parens, 0, "Parentheses must be balanced")
+
+  // 2. Pure 7-bit ASCII (zero codepage garbling on Windows MetaEditor) & zero MQL4 legacy APIs
+  assert.doesNotMatch(src, /[^\x00-\x7F]/)
+  assert.doesNotMatch(src, /#property\s+strict/)
+  assert.doesNotMatch(src, /\bOrderSend\s*\(/)
+  assert.doesNotMatch(src, /\bMarketInfo\s*\(/)
+
+  // 3. MQL5 input inline comments must not exceed 63 chars
+  for (const line of src.split("\n")) {
+    if (/^\s*input\s+(?!group\b)/.test(line) && line.includes("//")) {
+      const comment = line.split("//")[1].trim()
+      assert.ok(comment.length <= 63, `Input comment > 63 chars: ${comment}`)
+    }
+  }
+
+  // 4. Required FTMO guardrails & strict causal shift=1 lookups
+  assert.match(src, /CopyRates\(_Symbol,\s*PERIOD_D1,\s*1,\s*1/)
+  assert.match(src, /CopyBuffer\(g_handleD1MA60,\s*0,\s*1,\s*1/)
+  assert.match(src, /InpRiskPct\s*>\s*1\.0/)
+  assert.match(src, /InpMaxDailyLossBlockPct\s*=\s*2\.50/)
+  assert.match(src, /InpMaxTotalLossBlockPct\s*=\s*7\.00/)
+  assert.match(src, /IsFridayPreCloseBlocked/)
+  assert.match(src, /MathFloor\(rawLots\s*\/\s*volStep\)/)
+  assert.match(src, /MODEL_2A_BREAKOUT_3ATR/)
+  assert.match(src, /MODEL_2B_PURE_MA60/)
+})
