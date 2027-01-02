@@ -406,7 +406,7 @@ export function buildMXFSummaryPayload(data, titlePrefix = "🔔 【13:15 尾盤
 
 function fmtDivRiskLine(rp) {
   if (!rp) return "—"
-  if (rp.riskLocked) {
+  if (rp.riskLocked || Number(rp.maxContracts) <= 0) {
     const costPart = rp.riskPerContractNtd != null ? `單口風險 NT$${rp.riskPerContractNtd.toLocaleString()}｜` : ""
     return `🔒 ${costPart}${rp.lockReason || "鎖定 0 口"}`
   }
@@ -492,7 +492,7 @@ export function buildDivSignalPayload(data, engineKey = "rsi60", heading = null)
   }
   if (rp) {
     tgLines.push(
-      rp.riskLocked
+      rp.riskLocked || Number(rp.maxContracts) <= 0
         ? `🔒 ${escapeHtml(rp.lockReason || "鎖定 0 口")}`
         : `🛡️ 單口風險 NT$${rp.riskPerContractNtd.toLocaleString()} (含${rp.rtPts}pt) → 建議 <b>+${rp.maxContracts} 口</b>（保證金 ${rp.estTotalMarginPct}%）`
     )
@@ -540,7 +540,7 @@ export function buildDivWatchPayload(data) {
     `📌 Stop-Buy 頸線：<code>${fmt(tp.necklinePrice)}</code>（現價 <code>${fmt(data.liveQuote?.lastPrice)}</code>）`,
     `🛡️ 停損 p0：<code>${fmt(tp.stopPrice)}</code> (<code>${fmt(tp.stopDist)}</code>點)｜剩餘 ${tp.remainingBars ?? "—"} 根 30m K`,
     rp
-      ? rp.riskLocked
+      ? rp.riskLocked || Number(rp.maxContracts) <= 0
         ? `🔒 ${escapeHtml(rp.lockReason || "鎖定 0 口")}`
         : `📊 突破預估可下 <b>+${rp.maxContracts} 口</b>（單口風險 NT$${rp.riskPerContractNtd.toLocaleString()}）`
       : "",
@@ -583,10 +583,14 @@ export function buildDivSummaryPayload(data, titlePrefix = "📐 【背離子倉
         `計畫：進 \`${fmt(rsi.tradePlan.entryPrice)}\` → 損 p0 \`${fmt(rsi.tradePlan.stopPrice)}\` (${fmt(rsi.tradePlan.stopDist)}點) → **+2R \`${fmt(rsi.tradePlan.target2RPrice)}\`**`
       )
       if (rsi.riskPlan) {
+        const canRecommendRsi =
+          rsi.verdict === "LONG_SIGNAL" && !rsi.riskPlan.riskLocked && Number(rsi.riskPlan.maxContracts) > 0
         rLines.push(
-          rsi.riskPlan.riskLocked
-            ? `風控：🔒 ${rsi.riskPlan.lockReason}`
-            : `風控：建議 **+${rsi.riskPlan.maxContracts} 口**（單口風險 NT$${rsi.riskPlan.riskPerContractNtd.toLocaleString()}｜預算 NT$${rsi.riskPlan.riskBudgetNtd.toLocaleString()}）`
+          canRecommendRsi
+            ? `風控：建議 **+${rsi.riskPlan.maxContracts} 口**（單口風險 NT$${rsi.riskPlan.riskPerContractNtd.toLocaleString()}｜預算 NT$${rsi.riskPlan.riskBudgetNtd.toLocaleString()}）`
+            : rsi.verdict === "RECENT_SETUP"
+              ? `風控：觀望不追價（0 口｜單口風險 NT$${rsi.riskPlan.riskPerContractNtd.toLocaleString()}｜預算 NT$${rsi.riskPlan.riskBudgetNtd.toLocaleString()}）`
+              : `風控：🔒 ${rsi.riskPlan.lockReason || "風控鎖定 0 口"}`
         )
       }
     } else if (rsi.recentEvents?.length) {
@@ -606,10 +610,14 @@ export function buildDivSummaryPayload(data, titlePrefix = "📐 【背離子倉
         `頸線突破價 \`${fmt(obv.tradePlan.necklinePrice)}\` → 損 p0 \`${fmt(obv.tradePlan.stopPrice)}\` (${fmt(obv.tradePlan.stopDist)}點) → +1R \`${fmt(obv.tradePlan.trailActivate1R)}\` 啟 2.5×ATR (${fmt(obv.tradePlan.trailAtrDist)}點)`
       )
       if (obv.riskPlan) {
+        const canRecommendObv =
+          (obv.verdict === "LONG_BOS_SIGNAL" || obv.verdict === "ARMED_BOS_WATCH") &&
+          !obv.riskPlan.riskLocked &&
+          Number(obv.riskPlan.maxContracts) > 0
         oLines.push(
-          obv.riskPlan.riskLocked
-            ? `風控：🔒 ${obv.riskPlan.lockReason}`
-            : `風控：建議 **+${obv.riskPlan.maxContracts} 口**（單口風險 NT$${obv.riskPlan.riskPerContractNtd.toLocaleString()}｜預算 NT$${obv.riskPlan.riskBudgetNtd.toLocaleString()}）`
+          canRecommendObv
+            ? `風控：建議 **+${obv.riskPlan.maxContracts} 口**（單口風險 NT$${obv.riskPlan.riskPerContractNtd.toLocaleString()}｜預算 NT$${obv.riskPlan.riskBudgetNtd.toLocaleString()}）`
+            : `風控：🔒 ${obv.riskPlan.lockReason || "風控鎖定 0 口"}`
         )
       }
     } else if (obv.recentEvents?.length) {

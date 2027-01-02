@@ -243,9 +243,7 @@ export function computeDivergenceRiskPlan(opts = {}) {
     riskStateInvalid = false,
   } = safeOpts
 
-  const hasPrecommitted =
-    Object.prototype.hasOwnProperty.call(safeOpts, "precommittedContracts") &&
-    safeOpts.precommittedContracts !== undefined
+  const hasPrecommitted = Object.prototype.hasOwnProperty.call(safeOpts, "precommittedContracts")
   const precommittedContracts = safeOpts.precommittedContracts
 
   const hasUsedMgn =
@@ -350,7 +348,9 @@ export function computeDivergenceRiskPlan(opts = {}) {
 
   let lockReason = null
   if (riskLocked) {
-    if (contractsByAccountMargin <= 0 && usedMgn > 0) {
+    if (invalidInput) {
+      lockReason = `風控輸入參數無效或缺失，Fail-Closed 鎖定 0 口`
+    } else if (contractsByAccountMargin <= 0 && usedMgn > 0) {
       lockReason = `三倉合併保證金已用 NT$${Math.ceil(usedMgn).toLocaleString()}，剩餘額度 NT$${remainingAccountMarginNtd.toLocaleString()} 不足單口保證金 NT$${marginPerContractNtd.toLocaleString()}，鎖定 0 口`
     } else if (contractsByRisk <= 0) {
       lockReason = `單口含費稅滑價風險 NT$${riskPerContractNtd.toLocaleString()} 超過單筆預算 NT$${riskBudgetNtd.toLocaleString()}，鎖定 0 口`

@@ -1,9 +1,13 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import { fileURLToPath } from "node:url"
 import { computeDivergenceRiskPlan } from "../src/risk-sizing.mjs"
+import { buildDivSummaryPayload } from "../src/formatters.mjs"
 import {
   advanceDivergenceStateMachine,
   createEmptyDivergenceState,
+  evaluateObv30mNecklineBos,
   evaluateRsi60mImmediate2R,
   findCausalLowPivots,
   mergeBarsWithPanama,
@@ -574,6 +578,409 @@ test("P0 Round-4 v5: resting OBV 2 lots cancelled when CORE rises to 455k (<35% 
   assert.equal(n60, 5)
   assert.equal(n30, 10)
 })
+
+function buildRound5RsiFixture() {
+  const t0 = 1734000000000
+  const bars60 = []
+  const bars30 = []
+  for (let i = 0; i < 85; i++) {
+    let close = 23000 - i * 8
+    let low = close - 15
+    let high = close + 15
+    if (i >= 55 && i <= 62) { close = 22500 - (i - 54) * 55; low = i === 60 ? 22050 : close - 10; high = close + 20 }
+    else if (i >= 63 && i <= 75) { close = 22120 + (i - 62) * 35; low = close - 10; high = close + 20 }
+    else if (i >= 76 && i <= 81) { close = 22550 - (i - 75) * 82; low = i === 81 ? 22010 : close - 10; high = close + 20 }
+    else if (i >= 82) { close = 22180 + (i - 81) * 40; low = 22080 + (i - 81) * 20; high = close + 20 }
+    const ts60 = t0 + i * 3600_000
+    bars60.push({ ts: ts60, label: `h${i}`, session: "night", contract: "202501", open: close - 5, high, low, close, volume: 1200 })
+    bars30.push({ ts: ts60, label: `m${i}a`, session: "night", contract: "202501", open: close - 5, high, low, close, volume: 600 })
+    bars30.push({ ts: ts60 + 1800_000, label: `m${i}b`, session: "night", contract: "202501", open: close - 5, high, low, close, volume: 600 })
+  }
+  const nowMs = bars60[bars60.length - 1].ts + 70 * 60_000
+  const makePreloaded = (lastPrice) => ({
+    market: { id: "tmf", cid: "TMF", symbol: "TMFA5", displayName: "微型台指", pointValue: 10, rtPts: 9.2, contractMonth: "202501" },
+    liveQuote: { lastPrice, refPrice: 22300, diff: Number(lastPrice) - 22300, diffRate: 0, activeSession: "夜盤", quoteDate: "20241221", quoteTime: "002216" },
+    bars60m: bars60,
+    bars30m: bars30,
+    rollover: { rolled60m: false, rollSpread60m: 0, rolled30m: false, rollSpread30m: 0 },
+    nextStoredState: { contract: "202501", updatedAt: "2024-12-21T00:22:16+08:00", bars60m: [], bars30m: [] },
+  })
+  return { bars60, bars30, nowMs, makePreloaded }
+}
+
+function makeFreshKvEnv(coreUsedMarginNtd, nowMs, initialDivState = null, staticMarginPerContractNtd = null) {
+  const store = new Map()
+  store.set("core_risk_state_v1", {
+    capitalNtd: 1400000,
+    coreUsedMarginNtd,
+    staticMarginPerContractNtd,
+    maxAccountMarginPct: 0.35,
+    updatedAt: new Date(nowMs - 60_000).toISOString(),
+  })
+  store.set("div_bars_v1:tmf", {
+    bars60m: [],
+    bars30m: [],
+    divState: initialDivState || createEmptyDivergenceState(1400000),
+  })
+  return {
+    store,
+    env: {
+      ALERT_STATE: {
+        get: async (k, opt) => {
+          const v = store.get(k) ?? null
+          if (v === null) return null
+          const isJson = opt === "json" || (opt && typeof opt === "object" && opt.type === "json")
+          return isJson ? structuredClone(v) : JSON.stringify(v)
+        },
+        put: async (k, v) => {
+          store.set(k, typeof v === "string" ? JSON.parse(v) : structuredClone(v))
+        },
+      },
+    },
+  }
+}
+
+test("P0 Round-5 v6 B1: RSI FILTERED_OUT (livePrice=23000 & 22010) locks 0 lots in riskPlan/summary/approvedAlerts, removes pending, 0 dispatches", async () => {
+  const { nowMs, makePreloaded } = buildRound5RsiFixture()
+
+  // Sanity: 22300 -> 2 lots, 22370 -> 1 lot
+  const s22300 = await runDivergenceScan({
+    market: "tmf", engines: "rsi60,obv30", capitalNtd: 1400000, coreUsedMarginNtd: 0,
+    preloadedBars: makePreloaded(22300), nowMs,
+  })
+  assert.equal(s22300.engines.rsi60.verdict, "LONG_SIGNAL")
+  assert.equal(s22300.engines.rsi60.riskPlan.maxContracts, 2)
+  assert.equal(s22300.approvedAlerts.rsi60?.contracts, 2)
+  assert.equal(s22300.nextStoredState.divState.rsi60.pending?.contracts, 2)
+  assert.equal(decideDivCronAlerts(s22300, { mktKey: "TMF", session: "night" }).dispatches.length, 1)
+
+  const s22370 = await runDivergenceScan({
+    market: "tmf", engines: "rsi60,obv30", capitalNtd: 1400000, coreUsedMarginNtd: 0,
+    preloadedBars: makePreloaded(22370), nowMs,
+  })
+  assert.equal(s22370.engines.rsi60.verdict, "LONG_SIGNAL")
+  assert.equal(s22370.engines.rsi60.riskPlan.maxContracts, 1)
+  assert.equal(s22370.approvedAlerts.rsi60?.contracts, 1)
+  assert.equal(s22370.nextStoredState.divState.rsi60.pending?.contracts, 1)
+  assert.equal(decideDivCronAlerts(s22370, { mktKey: "TMF", session: "night" }).dispatches.length, 1)
+
+  // B1 counterexamples: 23000 (stopDist 990 > maxRisk, risk 9992 > 7000) & 22010 (stopDist 0 <= 0)
+  for (const badPx of [23000, 22010]) {
+    const scan = await runDivergenceScan({
+      market: "tmf", engines: "rsi60,obv30", capitalNtd: 1400000, coreUsedMarginNtd: 0,
+      preloadedBars: makePreloaded(badPx), nowMs,
+    })
+    assert.equal(scan.engines.rsi60.verdict, "FILTERED_OUT", `livePrice=${badPx} must stay FILTERED_OUT`)
+    assert.equal(scan.engines.rsi60.riskPlan.maxContracts, 0, `livePrice=${badPx} riskPlan.maxContracts must be 0`)
+    assert.equal(scan.engines.rsi60.riskPlan.riskLocked, true, `livePrice=${badPx} riskPlan.riskLocked must be true`)
+    assert.equal(scan.engines.rsi60.riskPlan.estTotalRiskNtd, 0)
+    assert.equal(scan.engines.rsi60.riskPlan.estTotalMarginNtd, 0)
+    if (badPx === 23000) {
+      assert.equal(scan.engines.rsi60.riskPlan.riskPerContractNtd, 9992, "23000 live risk/contract must reflect 990+9.2pt = NT$9,992")
+    }
+    assert.equal(scan.approvedAlerts.rsi60, null, `livePrice=${badPx} approvedAlerts.rsi60 must be null`)
+    assert.equal(scan.nextStoredState.divState.rsi60.pending, null, `livePrice=${badPx} pending order must be removed`)
+    assert.equal(decideDivCronAlerts(scan, { mktKey: "TMF", session: "night" }).dispatches.length, 0)
+
+    const rsiField = buildDivSummaryPayload(scan).discordEmbeds[0].fields.find((f) => f.name.includes("60m RSI"))
+    assert.ok(rsiField, "RSI60 summary field must exist")
+    assert.ok(!rsiField.value.includes("建議"), `livePrice=${badPx} RSI summary must NEVER recommend contracts`)
+    assert.ok(!rsiField.value.includes("+2 口"), `livePrice=${badPx} RSI summary must NEVER show +2 lots`)
+    assert.ok(rsiField.value.includes("🔒"), `livePrice=${badPx} RSI summary must show locked icon`)
+
+    // Formal Worker buildDivQueryResponse check
+    const { env } = makeFreshKvEnv(0, nowMs)
+    const qRes = await buildDivQueryResponse("tmf", "rsi60,obv30", env, { nowMs, preloadedBars: makePreloaded(badPx) })
+    assert.equal(qRes.divData.engines.rsi60.verdict, "FILTERED_OUT")
+    assert.equal(qRes.divData.engines.rsi60.riskPlan.maxContracts, 0)
+    assert.equal(qRes.divData.approvedAlerts.rsi60, null)
+    assert.equal(qRes.divData.nextStoredState.divState.rsi60.pending, null)
+    const qRsiField = qRes.embeds[0].fields.find((f) => f.name.includes("60m RSI"))
+    assert.ok(!qRsiField.value.includes("建議"))
+    assert.ok(qRsiField.value.includes("🔒"))
+  }
+})
+
+test("P0 Round-5 v6 B2: OBV armed 1-lot rescan after CORE drops 440k -> 0 stays capped at 1 lot in riskPlan, verdictDetail & summary with 0 new approvals", async () => {
+  const verifyB2Pair = async (bars30, nowMs, label) => {
+    const bars60 = []
+    for (let i = 0; i + 1 < bars30.length; i += 2) {
+      const a = bars30[i]
+      const b = bars30[i + 1]
+      bars60.push({
+        ts: a.ts, label: a.label, session: a.session, contract: a.contract,
+        open: a.open, high: Math.max(a.high, b.high), low: Math.min(a.low, b.low), close: b.close, volume: a.volume + b.volume,
+      })
+    }
+    const lastPx = bars30[bars30.length - 1].close
+    const preloadedBars = {
+      market: { id: "tmf", cid: "TMF", symbol: "TMFH4", displayName: "微型台指", pointValue: 10, rtPts: 9.2, contractMonth: bars30[bars30.length - 1].contract },
+      liveQuote: { lastPrice: lastPx, refPrice: lastPx, diff: 0, diffRate: 0, activeSession: "夜盤", quoteDate: "20240815", quoteTime: "170100" },
+      bars60m: bars60,
+      bars30m: bars30,
+      rollover: { rolled60m: false, rollSpread60m: 0, rolled30m: false, rollSpread30m: 0 },
+      nextStoredState: { contract: bars30[bars30.length - 1].contract, updatedAt: new Date(nowMs).toISOString(), bars60m: [], bars30m: [] },
+    }
+    const initState = createEmptyDivergenceState(1400000)
+    initState.obv30.lastProcessedTs = bars30[bars30.length - 2].ts
+    if (bars60.length >= 2) initState.rsi60.lastProcessedTs = bars60[bars60.length - 1].ts
+
+    // Scan 1: CORE = 440,000, staticMargin = 35,050 -> arms 1 lot (490k - 440k = 50k -> 1 lot)
+    const scan1 = await runDivergenceScan({
+      market: "tmf", engines: "obv30", capitalNtd: 1400000, coreUsedMarginNtd: 440000,
+      staticMarginPerContractNtd: 35050, storedState: { divState: initState }, preloadedBars, nowMs,
+    })
+    assert.equal(scan1.engines.obv30.verdict, "ARMED_BOS_WATCH", `${label} scan1 must arm OBV`)
+    assert.equal(scan1.nextStoredState.divState.obv30.armed?.contracts, 1, `${label} scan1 armed must be 1 lot`)
+    assert.equal(scan1.engines.obv30.riskPlan.maxContracts, 1, `${label} scan1 riskPlan must be 1 lot`)
+    assert.equal(scan1.approvedAlerts.obv30Armed?.contracts, 1, `${label} scan1 approved must be 1 lot`)
+
+    // Scan 2: Same bar, preserve state, drop CORE from 440,000 to 0 -> MUST stay capped at 1 lot & 0 new approvals!
+    const scan2 = await runDivergenceScan({
+      market: "tmf", engines: "obv30", capitalNtd: 1400000, coreUsedMarginNtd: 0,
+      staticMarginPerContractNtd: 35050, storedState: scan1.nextStoredState, preloadedBars, nowMs,
+    })
+    assert.equal(scan2.engines.obv30.verdict, "ARMED_BOS_WATCH", `${label} scan2 stays ARMED_BOS_WATCH`)
+    assert.equal(scan2.nextStoredState.divState.obv30.armed?.contracts, 1, `${label} scan2 armed slot stays 1 lot`)
+    assert.equal(scan2.approvedAlerts.obv30Armed, null, `${label} scan2 must NOT emit new armed approval`)
+    assert.equal(scan2.engines.obv30.riskPlan.maxContracts, 1, `${label} scan2 riskPlan must stay capped at 1 lot (NEVER 2!)`)
+    assert.equal(scan2.engines.obv30.riskPlan.estTotalMarginNtd, 35050, `${label} scan2 margin must reflect 1 lot`)
+    assert.equal(scan2.engines.obv30.riskPlan.estTotalRiskNtd, scan2.engines.obv30.riskPlan.riskPerContractNtd)
+    assert.ok(scan2.engines.obv30.verdictDetail.includes("口數 1 口"), `${label} verdictDetail must sync 口數 1 口`)
+    assert.ok(!scan2.engines.obv30.verdictDetail.includes("口數 2 口"), `${label} verdictDetail must NEVER show 口數 2 口`)
+    const sum2Text = JSON.stringify(buildDivSummaryPayload(scan2).discordEmbeds)
+    assert.ok(sum2Text.includes("+1 口"), `${label} summary must show +1 口`)
+    assert.ok(!sum2Text.includes("+2 口"), `${label} summary must NEVER show +2 口`)
+
+    // Formal Worker buildDivQueryResponse check across KV update 440k -> 0
+    const { store, env } = makeFreshKvEnv(440000, nowMs, initState, 35050)
+    const w1 = await buildDivQueryResponse("tmf", "obv30", env, { nowMs, preloadedBars })
+    assert.equal(w1.divData.engines.obv30.riskPlan.maxContracts, 1)
+    assert.equal(w1.divData.approvedAlerts.obv30Armed?.contracts, 1)
+    store.set("core_risk_state_v1", {
+      capitalNtd: 1400000, coreUsedMarginNtd: 0, staticMarginPerContractNtd: 35050,
+      maxAccountMarginPct: 0.35, updatedAt: new Date(nowMs - 30_000).toISOString(),
+    })
+    const w2 = await buildDivQueryResponse("tmf", "obv30", env, { nowMs, preloadedBars })
+    assert.equal(w2.divData.nextStoredState.divState.obv30.armed?.contracts, 1)
+    assert.equal(w2.divData.engines.obv30.riskPlan.maxContracts, 1)
+    assert.equal(w2.divData.approvedAlerts.obv30Armed, null)
+    assert.ok(!JSON.stringify(w2.embeds).includes("+2 口"))
+    assert.ok(JSON.stringify(w2.embeds).includes("+1 口"))
+  }
+
+  // Part A: Self-contained synthetic 85-bar OBV bullish divergence (pivotLeft=5, pivotRight=3 -> p1=60, p2=81, confirm=84!)
+  const t0 = 1723526100000
+  const syn30 = []
+  for (let i = 0; i < 85; i++) {
+    let open = 23600
+    let close = 23600
+    let low = 23570
+    let high = 23630
+    let volume = 1000
+    if (i < 55) {
+      close = 23600 + (i % 2 === 0 ? 15 : -15)
+      open = close - 5
+      low = close - 30
+      high = close + 30
+      volume = 1000
+    } else if (i >= 55 && i <= 63) {
+      close = 23600 - (i - 54) * 20
+      if (i === 60) { close = 23450; low = 23420; high = 23490 }
+      else if (i > 60) { close = 23480 + (i - 60) * 35; low = close - 20; high = close + 30 }
+      else { low = close - 20; high = close + 25 }
+      open = close - 5
+      volume = i <= 60 ? 5000 : 12000
+    } else if (i >= 64 && i <= 75) {
+      close = 23560 + (i - 63) * 7
+      open = close - 5
+      low = close - 20
+      high = i === 70 ? 23660 : close + 25
+      volume = 8000
+    } else if (i >= 76 && i <= 80) {
+      close = 23620 - (i - 75) * 30
+      open = close + 5
+      low = close - 20
+      high = close + 25
+      volume = 200
+    } else if (i === 81) {
+      close = 23440; open = 23470; low = 23400; high = 23480; volume = 200
+    } else {
+      // i = 82, 83, 84: 3 higher lows after p2=81 so confirmIdx = 81 + 3 = 84!
+      close = 23480 + (i - 81) * 25
+      open = close - 10
+      low = close - 25
+      high = close + 25
+      volume = 3000
+    }
+    syn30.push({ ts: t0 + i * 1800_000, label: `s${i}`, session: "night", contract: "202408", open, high, low, close, volume })
+  }
+
+  await verifyB2Pair(syn30, syn30[84].ts + 31 * 60_000, "Synthetic-OBV30")
+
+  // Part B: Exact AuditPack data/alert_v4_tmf_30m.csv slice (2024-08-13 13:15 .. 2024-08-15 16:30, 81 bars)
+  const csvPath = fileURLToPath(new URL("../../data/alert_v4_tmf_30m.csv", import.meta.url))
+  if (fs.existsSync(csvPath)) {
+    const lines = fs.readFileSync(csvPath, "utf8").trim().split(/\r?\n/)
+    const real81 = []
+    for (let idx = 1; idx < lines.length; idx++) {
+      const cols = lines[idx].split(",")
+      const bucket = cols[0]
+      if (bucket >= "2024-08-13 13:15" && bucket <= "2024-08-15 16:30") {
+        real81.push({
+          ts: Date.parse(bucket.replace(" ", "T") + ":00+08:00"),
+          label: bucket,
+          session: cols[3] === "1" ? "day" : "night",
+          contract: cols[2],
+          open: Number(cols[4]),
+          high: Number(cols[5]),
+          low: Number(cols[6]),
+          close: Number(cols[7]),
+          volume: Number(cols[10]),
+        })
+      }
+    }
+    assert.equal(real81.length, 81, "Real TMF CSV 2024-08-13 13:15..2024-08-15 16:30 must contain 81 bars")
+    await verifyB2Pair(real81, real81[real81.length - 1].ts + 31 * 60_000, "Real-CSV-81bar")
+  }
+})
+
+test("P0 Round-5 v6 B3: missing contracts key on rsi60.pending & obv30.armed fails CLOSED (0 ENTRY, cancelled) in risk-sizing, state machine & formal Worker", async () => {
+  // 1. Direct computeDivergenceRiskPlan with explicit { precommittedContracts: undefined } -> 0 lots!
+  const rpUndef = computeDivergenceRiskPlan({
+    entryPrice: 22000, stopDist: 80, capitalNtd: 1400000, precommittedContracts: undefined,
+  })
+  assert.equal(rpUndef.maxContracts, 0)
+  assert.equal(rpUndef.riskLocked, true)
+  assert.equal(rpUndef.capBinding, "invalid_input_fail_closed")
+
+  // 2. Exact 86-bar fixture from Round-5 B3 (O=22100, H=22150, L=22050, C=22120)
+  const t0 = 1734000000000
+  const bars60 = []
+  const bars30 = []
+  for (let i = 0; i < 86; i++) {
+    bars60.push({ ts: t0 + i * 3600_000, label: `h${i}`, session: "day", contract: "202501", open: 22100, high: 22150, low: 22050, close: 22120, volume: 500 })
+    bars30.push({ ts: t0 + i * 1800_000, label: `m${i}`, session: "day", contract: "202501", open: 22100, high: 22150, low: 22050, close: 22120, volume: 500 })
+  }
+
+  // Missing contracts on rsi60.pending -> 0 ENTRY, pending cancelled!
+  const stRsiMissing = createEmptyDivergenceState(1400000)
+  stRsiMissing.rsi60.lastProcessedTs = bars60[84].ts
+  stRsiMissing.rsi60.pending = { signalId: "b3_rsi_missing", slPx: 22000, atrRef: 100 }
+  const smRsi = advanceDivergenceStateMachine(stRsiMissing, bars60, [], { coreUsedMarginNtd: 0 })
+  assert.equal(smRsi.state.rsi60.pos, null)
+  assert.equal(smRsi.state.rsi60.pending, null)
+  assert.equal(smRsi.actions.filter((a) => a.type === "ENTRY").length, 0)
+  assert.ok(smRsi.actions.some((a) => a.type === "RESTING_ORDER_CANCELLED_INVALID" && a.engine === "rsi60"))
+
+  // Missing contracts on obv30.armed -> 0 ENTRY, armed cancelled!
+  const stObvMissing = createEmptyDivergenceState(1400000)
+  stObvMissing.obv30.lastProcessedTs = bars30[84].ts
+  stObvMissing.obv30.armed = { signalId: "b3_obv_missing", slPx: 22000, trigPx: 22120 }
+  const smObv = advanceDivergenceStateMachine(stObvMissing, [], bars30, { coreUsedMarginNtd: 0 })
+  assert.equal(smObv.state.obv30.pos, null)
+  assert.equal(smObv.state.obv30.armed, null)
+  assert.equal(smObv.actions.filter((a) => a.type === "ENTRY").length, 0)
+  assert.ok(smObv.actions.some((a) => a.type === "RESTING_ORDER_CANCELLED_INVALID" && a.engine === "obv30"))
+
+  // Formal Worker buildDivQueryResponse verification for BOTH missing-contracts resting orders
+  const nowMs60 = bars60[85].ts + 70 * 60_000
+  const preloadedB3 = {
+    market: { id: "tmf", cid: "TMF", symbol: "TMFA5", displayName: "微型台指", pointValue: 10, rtPts: 9.2, contractMonth: "202501" },
+    liveQuote: { lastPrice: 22120, refPrice: 22120, diff: 0, diffRate: 0, activeSession: "日盤", quoteDate: "20241221", quoteTime: "100000" },
+    bars60m: bars60,
+    bars30m: bars30,
+    rollover: { rolled60m: false, rollSpread60m: 0, rolled30m: false, rollSpread30m: 0 },
+    nextStoredState: { contract: "202501", updatedAt: new Date(nowMs60).toISOString(), bars60m: [], bars30m: [] },
+  }
+  const stWorkerRsi = createEmptyDivergenceState(1400000)
+  stWorkerRsi.rsi60.lastProcessedTs = bars60[84].ts
+  stWorkerRsi.obv30.lastProcessedTs = bars30[85].ts
+  stWorkerRsi.rsi60.pending = { signalId: "b3_w_rsi", slPx: 22000, atrRef: 100 }
+  const { env: envWRsi } = makeFreshKvEnv(0, nowMs60, stWorkerRsi)
+  const qRsi = await buildDivQueryResponse("tmf", "rsi60,obv30", envWRsi, { nowMs: nowMs60, preloadedBars: preloadedB3 })
+  assert.equal(qRsi.divData.nextStoredState.divState.rsi60.pos, null)
+  assert.equal(qRsi.divData.nextStoredState.divState.rsi60.pending, null)
+  assert.equal(qRsi.divData.stateMachineActions.filter((a) => a.type === "ENTRY").length, 0)
+
+  const stWorkerObv = createEmptyDivergenceState(1400000)
+  stWorkerObv.rsi60.lastProcessedTs = bars60[85].ts
+  stWorkerObv.obv30.lastProcessedTs = bars30[84].ts
+  stWorkerObv.obv30.armed = { signalId: "b3_w_obv", slPx: 22000, trigPx: 22120 }
+  const { env: envWObv } = makeFreshKvEnv(0, nowMs60, stWorkerObv)
+  const qObv = await buildDivQueryResponse("tmf", "rsi60,obv30", envWObv, { nowMs: nowMs60, preloadedBars: preloadedB3 })
+  assert.equal(qObv.divData.nextStoredState.divState.obv30.pos, null)
+  assert.equal(qObv.divData.nextStoredState.divState.obv30.armed, null)
+  assert.equal(qObv.divData.stateMachineActions.filter((a) => a.type === "ENTRY").length, 0)
+
+  // Control: explicit contracts: 1 enters EXACTLY 1 lot for both engines
+  const stRsiOk = createEmptyDivergenceState(1400000)
+  stRsiOk.rsi60.lastProcessedTs = bars60[84].ts
+  stRsiOk.rsi60.pending = { signalId: "b3_rsi_ok", slPx: 22000, atrRef: 100, contracts: 1 }
+  const smRsiOk = advanceDivergenceStateMachine(stRsiOk, bars60, [], { coreUsedMarginNtd: 0 })
+  assert.equal(smRsiOk.state.rsi60.pos?.contracts, 1)
+
+  const stObvOk = createEmptyDivergenceState(1400000)
+  stObvOk.obv30.lastProcessedTs = bars30[84].ts
+  stObvOk.obv30.armed = { signalId: "b3_obv_ok", slPx: 22000, trigPx: 22120, contracts: 1 }
+  const smObvOk = advanceDivergenceStateMachine(stObvOk, [], bars30, { coreUsedMarginNtd: 0 })
+  assert.equal(smObvOk.state.obv30.pos?.contracts, 1)
+})
+
+test("P0 Round-5 v6 B4: invalid rsiRiskPct/rsiNotionalCap/obvRiskPct/obvNotionalCap & invalid liveQuote.lastPrice ALL fail CLOSED (0 lots, 0 dispatches, synced copy)", async () => {
+  const { bars60, bars30, nowMs, makePreloaded } = buildRound5RsiFixture()
+  const badValues = [null, [0], Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]
+
+  // 1. runDivergenceScan risk param corruption (one field at a time)
+  for (const field of ["rsiRiskPct", "rsiNotionalCap", "obvRiskPct", "obvNotionalCap"]) {
+    for (const badVal of badValues) {
+      const scan = await runDivergenceScan({
+        market: "tmf", engines: "rsi60,obv30", capitalNtd: 1400000, coreUsedMarginNtd: 0,
+        [field]: badVal,
+        preloadedBars: makePreloaded(22370),
+        nowMs,
+      })
+      assert.equal(scan.riskControls.riskStateValid, false, `${field}=${String(badVal)} must invalidate riskState`)
+      assert.equal(scan.engines.rsi60.verdict, "RISK_LOCKED", `${field}=${String(badVal)} must lock rsi60`)
+      assert.equal(scan.engines.obv30.verdict, "RISK_LOCKED", `${field}=${String(badVal)} must lock obv30`)
+      assert.equal(scan.engines.rsi60.riskPlan.maxContracts, 0)
+      assert.equal(scan.engines.rsi60.riskPlan.riskLocked, true)
+      assert.ok(!scan.engines.rsi60.verdictTitle.includes("觸發"))
+      assert.ok(!scan.engines.rsi60.verdictDetail.includes("可下"))
+      assert.equal(scan.approvedAlerts.rsi60, null)
+      assert.equal(scan.nextStoredState.divState.rsi60.pending, null)
+      assert.equal(decideDivCronAlerts(scan, { mktKey: "TMF", session: "night" }).dispatches.length, 0)
+      assert.ok(!JSON.stringify(buildDivSummaryPayload(scan).discordEmbeds).includes("建議"))
+    }
+  }
+
+  // 2. Worker preloadedBars with invalid liveQuote.lastPrice (null, [0], NaN, Infinity, 0, -10) -> NEVER fall back to bar close!
+  for (const badPx of [null, [0], Number.NaN, Number.POSITIVE_INFINITY, 0, -10]) {
+    const { env } = makeFreshKvEnv(0, nowMs)
+    const qRes = await buildDivQueryResponse("tmf", "rsi60,obv30", env, {
+      nowMs,
+      preloadedBars: makePreloaded(badPx),
+    })
+    assert.equal(qRes.divData.riskControls.riskStateValid, false, `lastPrice=${String(badPx)} must invalidate riskState`)
+    assert.equal(qRes.divData.engines.rsi60.verdict, "RISK_LOCKED", `lastPrice=${String(badPx)} must lock rsi60`)
+    assert.equal(qRes.divData.engines.obv30.verdict, "RISK_LOCKED", `lastPrice=${String(badPx)} must lock obv30`)
+    assert.equal(qRes.divData.engines.rsi60.riskPlan.maxContracts, 0)
+    assert.equal(qRes.divData.engines.rsi60.riskPlan.riskLocked, true)
+    assert.equal(qRes.divData.approvedAlerts.rsi60, null)
+    assert.equal(qRes.divData.nextStoredState.divState.rsi60.pending, null)
+    assert.equal(decideDivCronAlerts(qRes.divData, { mktKey: "TMF", session: "night" }).dispatches.length, 0)
+    assert.ok(!JSON.stringify(qRes.embeds).includes("建議"))
+
+    // Direct evaluator calls with explicit invalid livePrice must ALSO fail CLOSED!
+    const directRsi = evaluateRsi60mImmediate2R(bars60, { livePrice: badPx })
+    assert.equal(directRsi.verdict, "RISK_LOCKED")
+    assert.equal(directRsi.riskPlan.maxContracts, 0)
+    const directObv = evaluateObv30mNecklineBos(bars30, { livePrice: badPx })
+    assert.equal(directObv.verdict, "RISK_LOCKED")
+    assert.equal(directObv.riskPlan.maxContracts, 0)
+  }
+})
+
 
 
 

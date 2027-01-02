@@ -580,18 +580,21 @@ export function detectBullishDivergenceEvents(bars, ind, {
 }
 
 // ------------------------------------------------------------------ Engine 1: 60m RSI(14) Immediate_2R (Long-Only)
-export function evaluateRsi60mImmediate2R(closedBars, {
-  livePrice = null,
-  pointValue = 10,
-  rtPts = 9.2,
-  capitalNtd = DEFAULT_CAPITAL_NTD,
-  riskPct = DIV_DEFAULTS.singleRsiRiskPct,
-  maxNotionalPct = DIV_DEFAULTS.singleRsiNotionalCap,
-  maxContractsCap = DIV_DEFAULTS.maxContractsCap,
-  staticMarginPerContractNtd = null,
-  usedAccountMarginNtd = 0,
-  maxAccountMarginPct = 0.35,
-} = {}) {
+export function evaluateRsi60mImmediate2R(closedBars, opts = {}) {
+  const safeOpts = opts && typeof opts === "object" ? opts : {}
+  const {
+    pointValue = 10,
+    rtPts = 9.2,
+    capitalNtd = DEFAULT_CAPITAL_NTD,
+    riskPct = DIV_DEFAULTS.singleRsiRiskPct,
+    maxNotionalPct = DIV_DEFAULTS.singleRsiNotionalCap,
+    maxContractsCap = DIV_DEFAULTS.maxContractsCap,
+    staticMarginPerContractNtd = null,
+    usedAccountMarginNtd = 0,
+    maxAccountMarginPct = 0.35,
+  } = safeOpts
+  const hasLivePriceOpt = Object.prototype.hasOwnProperty.call(safeOpts, "livePrice")
+  const livePrice = safeOpts.livePrice
   const n = closedBars.length
   const atr = calcWilderAtr(closedBars, DIV_DEFAULTS.atrLength)
   const rsi = calcWilderRsi(closedBars, DIV_DEFAULTS.rsiLength)
@@ -618,16 +621,50 @@ export function evaluateRsi60mImmediate2R(closedBars, {
     }
   }
 
+  const closeRefPx = latestBar.close
+  const livePriceValid = !hasLivePriceOpt || (isValidFiniteNum(livePrice) && Number(livePrice) > 0)
+  if (!livePriceValid) {
+    const lockReason = `🔒 無效即時報價 livePrice (${String(livePrice)})，鎖定 0 口`
+    return {
+      engineId: "rsi60_imm2r",
+      name: "60m RSI(14) 底背離 Immediate 2R（多單）",
+      timeframe: "60m",
+      verdict: "RISK_LOCKED",
+      verdictTitle: "🔒 風控鎖定（0 口）",
+      verdictDetail: lockReason,
+      closedBarsCount: n,
+      latestBar,
+      indicators: { rsi14: round2(latestRsi), atr14: round2(latestAtr) },
+      signalEvent: null,
+      tradePlan: null,
+      riskPlan: {
+        ...computeDivergenceRiskPlan({
+          entryPrice: closeRefPx,
+          stopDist: 1,
+          pointValue,
+          capitalNtd,
+          riskPct,
+          maxNotionalPct,
+          rtPts,
+          maxContractsCap,
+          staticMarginPerContractNtd,
+          usedAccountMarginNtd,
+          maxAccountMarginPct,
+          riskStateInvalid: true,
+        }),
+        lockReason,
+      },
+      recentEvents: [],
+    }
+  }
+
   const events = detectBullishDivergenceEvents(closedBars, rsi, {
     indZoneLow: DIV_DEFAULTS.rsiOversoldZone,
   })
   const latestEv = events.length > 0 ? events[events.length - 1] : null
   const barsSinceLastEv = latestEv ? latestIdx - latestEv.confirmIdx : Infinity
 
-  const closeRefPx = latestBar.close
-  const refEntry = Number.isFinite(Number(livePrice)) && Number(livePrice) > 0
-    ? Number(livePrice)
-    : closeRefPx
+  const refEntry = hasLivePriceOpt ? Number(livePrice) : closeRefPx
 
   let verdict = "PASS"
   let verdictTitle = "空手觀望 (PASS)"
@@ -677,22 +714,55 @@ export function evaluateRsi60mImmediate2R(closedBars, {
       validRisk: validExec,
       latencySensitive: true,
     }
-    const rp = validExec
-      ? computeDivergenceRiskPlan({
-          entryPrice: execPx,
-          stopDist,
-          pointValue,
-          capitalNtd,
-          riskPct,
-          maxNotionalPct,
-          rtPts,
-          maxContractsCap,
-          staticMarginPerContractNtd,
-          usedAccountMarginNtd,
-          maxAccountMarginPct,
-          precommittedContracts: closeRp ? closeRp.maxContracts : 0,
-        })
-      : closeRp
+    let rp
+    if (validExec) {
+      rp = computeDivergenceRiskPlan({
+        entryPrice: execPx,
+        stopDist,
+        pointValue,
+        capitalNtd,
+        riskPct,
+        maxNotionalPct,
+        rtPts,
+        maxContractsCap,
+        staticMarginPerContractNtd,
+        usedAccountMarginNtd,
+        maxAccountMarginPct,
+        precommittedContracts: closeRp ? closeRp.maxContracts : 0,
+      })
+    } else {
+      const invalidReason = !validCloseIntent
+        ? `收盤停損距離 ${round2(closeStopDist)} 點超出合理區間 [${round2(closeMinRisk)} ~ ${round2(closeMaxRisk)} 點]，鎖定 0 口`
+        : stopDist <= 0
+          ? `現價 ${round2(execPx)} 已跌破樞紐停損 ${slPx}，鎖定 0 口`
+          : `即時停損距離 ${round2(stopDist)} 點超出上限 ${round2(closeMaxRisk)} 點，鎖定 0 口`
+      const baseLocked = computeDivergenceRiskPlan({
+        entryPrice: execPx,
+        stopDist,
+        pointValue,
+        capitalNtd,
+        riskPct,
+        maxNotionalPct,
+        rtPts,
+        maxContractsCap,
+        staticMarginPerContractNtd,
+        usedAccountMarginNtd,
+        maxAccountMarginPct,
+        precommittedContracts: 0,
+      })
+      rp = {
+        ...baseLocked,
+        maxContracts: 0,
+        riskLocked: true,
+        capBinding: "filtered_out",
+        lockReason: invalidReason,
+        estTotalMarginNtd: 0,
+        estTotalMarginPct: 0,
+        estTotalNotionalNtd: 0,
+        estTotalNotionalPct: 0,
+        estTotalRiskNtd: 0,
+      }
+    }
     return { tp, rp }
   }
 
@@ -761,18 +831,21 @@ export function evaluateRsi60mImmediate2R(closedBars, {
 }
 
 // ------------------------------------------------------------------ Engine 2: 30m OBV Neckline_BOS_Trail (Long-Only)
-export function evaluateObv30mNecklineBos(closedBars, {
-  livePrice = null,
-  pointValue = 10,
-  rtPts = 9.2,
-  capitalNtd = DEFAULT_CAPITAL_NTD,
-  riskPct = DIV_DEFAULTS.dualObvRiskPct,
-  maxNotionalPct = DIV_DEFAULTS.dualObvNotionalCap,
-  maxContractsCap = DIV_DEFAULTS.maxContractsCap,
-  staticMarginPerContractNtd = null,
-  usedAccountMarginNtd = 0,
-  maxAccountMarginPct = 0.35,
-} = {}) {
+export function evaluateObv30mNecklineBos(closedBars, opts = {}) {
+  const safeOpts = opts && typeof opts === "object" ? opts : {}
+  const {
+    pointValue = 10,
+    rtPts = 9.2,
+    capitalNtd = DEFAULT_CAPITAL_NTD,
+    riskPct = DIV_DEFAULTS.dualObvRiskPct,
+    maxNotionalPct = DIV_DEFAULTS.dualObvNotionalCap,
+    maxContractsCap = DIV_DEFAULTS.maxContractsCap,
+    staticMarginPerContractNtd = null,
+    usedAccountMarginNtd = 0,
+    maxAccountMarginPct = 0.35,
+  } = safeOpts
+  const hasLivePriceOpt = Object.prototype.hasOwnProperty.call(safeOpts, "livePrice")
+  const livePrice = safeOpts.livePrice
   const n = closedBars.length
   const atr = calcWilderAtr(closedBars, DIV_DEFAULTS.atrLength)
   const obv = calcObv(closedBars)
@@ -795,6 +868,42 @@ export function evaluateObv30mNecklineBos(closedBars, {
       signalEvent: null,
       tradePlan: null,
       riskPlan: null,
+      recentEvents: [],
+    }
+  }
+
+  const livePriceValid = !hasLivePriceOpt || (isValidFiniteNum(livePrice) && Number(livePrice) > 0)
+  if (!livePriceValid) {
+    const lockReason = `🔒 無效即時報價 livePrice (${String(livePrice)})，鎖定 0 口`
+    return {
+      engineId: "obv30_bos",
+      name: "30m OBV 底背離頸線突破 Trail（多單）",
+      timeframe: "30m",
+      verdict: "RISK_LOCKED",
+      verdictTitle: "🔒 風控鎖定（0 口）",
+      verdictDetail: lockReason,
+      closedBarsCount: n,
+      latestBar,
+      indicators: { obv: Math.round(latestObv || 0), atr14: round2(latestAtr) },
+      signalEvent: null,
+      tradePlan: null,
+      riskPlan: {
+        ...computeDivergenceRiskPlan({
+          entryPrice: latestBar.close,
+          stopDist: 1,
+          pointValue,
+          capitalNtd,
+          riskPct,
+          maxNotionalPct,
+          rtPts,
+          maxContractsCap,
+          staticMarginPerContractNtd,
+          usedAccountMarginNtd,
+          maxAccountMarginPct,
+          riskStateInvalid: true,
+        }),
+        lockReason,
+      },
       recentEvents: [],
     }
   }
@@ -920,6 +1029,18 @@ export function evaluateObv30mNecklineBos(closedBars, {
       verdict = "SAME_BAR_STOPPED"
       verdictTitle = "🔴 30m OBV 盤中觸及頸線但同棒反跌觸及停損"
       verdictDetail = `30m 盤中觸及頸線 ${tradePlan.necklinePrice} 觸發預掛 Stop-Buy，但同棒最低跌破停損 ${slPx}（保守計入同棒停損，勿事後補單）。`
+      riskPlan = {
+        ...riskPlan,
+        maxContracts: 0,
+        riskLocked: true,
+        capBinding: "same_bar_stopped",
+        lockReason: `同棒反跌觸及停損 ${slPx}，鎖定 0 口（勿事後補單）`,
+        estTotalMarginNtd: 0,
+        estTotalMarginPct: 0,
+        estTotalNotionalNtd: 0,
+        estTotalNotionalPct: 0,
+        estTotalRiskNtd: 0,
+      }
     } else if (riskPlan.riskLocked) {
       verdict = "LOCKED_ZERO_LOT"
       verdictTitle = "🔒 30m OBV 頸線觸發但風控鎖定 0 口 (LOCKED)"
@@ -930,7 +1051,7 @@ export function evaluateObv30mNecklineBos(closedBars, {
       verdictDetail = `30m 盤中觸及突破 OBV 底背離頸線 ${tradePlan.necklinePrice}（預掛 Stop-Buy 參考成交 ${tradePlan.entryPrice}；${closeStatus}；停損 ${slPx}，距 ${tradePlan.stopDist} 點），可下 ${riskPlan.maxContracts} 口。達 +1R (${tradePlan.trailActivate1R}) 後啟動 1 點取整 2.5×ATR (${tradePlan.trailAtrDist} 點) 移動停利。`
     }
   } else if (activePending) {
-    const { ev, trigPx, slPx, expIdx } = activePending
+    const { ev, trigPx, slPx, expIdx, precommittedContracts } = activePending
     const remBars = Math.max(0, expIdx - latestIdx)
     const stopDist = trigPx - slPx
     const minRisk = Number.isFinite(latestAtr) ? Math.max(DIV_DEFAULTS.minRiskAtrMult * latestAtr, DIV_DEFAULTS.obvMinRiskPct * trigPx) : NaN
@@ -966,8 +1087,9 @@ export function evaluateObv30mNecklineBos(closedBars, {
         staticMarginPerContractNtd,
         usedAccountMarginNtd,
         maxAccountMarginPct,
+        precommittedContracts,
       })
-      const curPx = Number.isFinite(Number(livePrice)) && Number(livePrice) > 0 ? Number(livePrice) : latestBar.close
+      const curPx = hasLivePriceOpt ? Number(livePrice) : latestBar.close
       const distToTrig = round2(trigPx - curPx)
       verdict = riskPlan.riskLocked ? "LOCKED_ZERO_LOT" : "ARMED_BOS_WATCH"
       verdictTitle = riskPlan.riskLocked
@@ -1098,6 +1220,10 @@ export function advanceDivergenceStateMachine(prevState, closed60, closed30, {
     !isValidFiniteNum(marginRate) || Number(marginRate) <= 0 ||
     !isValidFiniteNum(coreUsedMarginNtd) || Number(coreUsedMarginNtd) < 0 ||
     !isValidFiniteNum(maxAccountMarginPct) || Number(maxAccountMarginPct) <= 0 ||
+    !isValidFiniteNum(rsiRiskPct) || Number(rsiRiskPct) <= 0 ||
+    !isValidFiniteNum(rsiNotionalCap) || Number(rsiNotionalCap) <= 0 ||
+    !isValidFiniteNum(obvRiskPct) || Number(obvRiskPct) <= 0 ||
+    !isValidFiniteNum(obvNotionalCap) || Number(obvNotionalCap) <= 0 ||
     (staticMarginPerContractNtd !== null && staticMarginPerContractNtd !== undefined && (!isValidFiniteNum(staticMarginPerContractNtd) || Number(staticMarginPerContractNtd) <= 0))
 
   const cap = isValidFiniteNum(st.capitalNtd) && Number(st.capitalNtd) > 0 ? Number(st.capitalNtd) : DEFAULT_CAPITAL_NTD
@@ -1161,24 +1287,37 @@ export function advanceDivergenceStateMachine(prevState, closed60, closed30, {
 
       if (!st.rsi60.pos && st.rsi60.pending) {
         const pend = st.rsi60.pending
-        const entryPx = b.open
-        const sd = entryPx - pend.slPx
-        if (!invalidRisk && sd > 0 && sd <= DIV_DEFAULTS.maxRiskAtrMult * pend.atrRef) {
-          const usedM = Math.ceil(safeCoreMgn) + calcLegMargin(st.obv30.pos, entryPx) + calcLegMargin(st.obv30.armed, entryPx)
-          const rp = computeDivergenceRiskPlan({
-            entryPrice: entryPx, stopDist: sd, pointValue, capitalNtd: cap,
-            riskPct: rsiRiskPct, maxNotionalPct: rsiNotionalCap, rtPts, marginRate,
-            staticMarginPerContractNtd, usedAccountMarginNtd: usedM, maxAccountMarginPct,
-            precommittedContracts: pend.contracts,
-            riskStateInvalid: invalidRisk,
+        const hasValidPendContracts = isValidFiniteNum(pend.contracts) && Math.floor(Number(pend.contracts)) > 0
+        const hasValidPendParams = isValidFiniteNum(pend.slPx) && isValidFiniteNum(pend.atrRef) && Number(pend.atrRef) > 0
+        if (!hasValidPendContracts || !hasValidPendParams) {
+          actions.push({
+            engine: "rsi60",
+            type: "RESTING_ORDER_CANCELLED_INVALID",
+            signalId: pend.signalId || null,
+            prevContracts: 0,
+            newContracts: 0,
+            reason: `既有 RSI60 待進場掛單缺少或無效欄位 (contracts=${String(pend.contracts)})，Fail-Closed 撤銷不進場`,
           })
-          if (rp.maxContracts > 0) {
-            st.rsi60.pos = {
-              signalId: pend.signalId, entryTs: b.ts, entryPx, slPx: pend.slPx,
-              tpPx: Math.ceil(entryPx + 2.0 * sd), contracts: rp.maxContracts, barsHeld: 0,
-              basisContract: barBasis,
+        } else {
+          const entryPx = b.open
+          const sd = entryPx - Number(pend.slPx)
+          if (!invalidRisk && sd > 0 && sd <= DIV_DEFAULTS.maxRiskAtrMult * Number(pend.atrRef)) {
+            const usedM = Math.ceil(safeCoreMgn) + calcLegMargin(st.obv30.pos, entryPx) + calcLegMargin(st.obv30.armed, entryPx)
+            const rp = computeDivergenceRiskPlan({
+              entryPrice: entryPx, stopDist: sd, pointValue, capitalNtd: cap,
+              riskPct: rsiRiskPct, maxNotionalPct: rsiNotionalCap, rtPts, marginRate,
+              staticMarginPerContractNtd, usedAccountMarginNtd: usedM, maxAccountMarginPct,
+              precommittedContracts: Math.floor(Number(pend.contracts)),
+              riskStateInvalid: invalidRisk,
+            })
+            if (rp.maxContracts > 0) {
+              st.rsi60.pos = {
+                signalId: pend.signalId, entryTs: b.ts, entryPx, slPx: Number(pend.slPx),
+                tpPx: Math.ceil(entryPx + 2.0 * sd), contracts: rp.maxContracts, barsHeld: 0,
+                basisContract: barBasis,
+              }
+              actions.push({ engine: "rsi60", type: "ENTRY", signalId: pend.signalId, ts: b.ts, entryPx, contracts: rp.maxContracts })
             }
-            actions.push({ engine: "rsi60", type: "ENTRY", signalId: pend.signalId, ts: b.ts, entryPx, contracts: rp.maxContracts })
           }
         }
         st.rsi60.pending = null
@@ -1237,35 +1376,51 @@ export function advanceDivergenceStateMachine(prevState, closed60, closed30, {
 
       if (!st.obv30.pos && st.obv30.armed) {
         const arm = st.obv30.armed
-        arm.barsWaited += 1
-        if (arm.barsWaited > DIV_DEFAULTS.obvBosExpiryBars || b.open <= arm.slPx) {
+        const hasValidArmContracts = isValidFiniteNum(arm.contracts) && Math.floor(Number(arm.contracts)) > 0
+        const hasValidArmPrices = isValidFiniteNum(arm.trigPx) && isValidFiniteNum(arm.slPx) && Number(arm.trigPx) > Number(arm.slPx)
+        if (!hasValidArmContracts || !hasValidArmPrices) {
           st.obv30.armed = null
-        } else if (b.high >= arm.trigPx) {
-          const fillPx = Math.max(b.open, arm.trigPx)
-          const sd = fillPx - arm.slPx
-          const minR = Math.max(DIV_DEFAULTS.minRiskAtrMult * aPrev, DIV_DEFAULTS.obvMinRiskPct * fillPx)
-          const maxR = DIV_DEFAULTS.maxRiskAtrMult * aPrev
-          if (!invalidRisk && Number.isFinite(aPrev) && aPrev > 0 && sd >= minR && sd <= maxR) {
-            const usedM = Math.ceil(safeCoreMgn) + calcLegMargin(st.rsi60.pos, fillPx) + calcLegMargin(st.rsi60.pending, fillPx)
-            const rp = computeDivergenceRiskPlan({
-              entryPrice: fillPx, stopDist: sd, pointValue, capitalNtd: cap,
-              riskPct: obvRiskPct, maxNotionalPct: obvNotionalCap, rtPts, marginRate,
-              staticMarginPerContractNtd, usedAccountMarginNtd: usedM, maxAccountMarginPct,
-              precommittedContracts: arm.contracts,
-              riskStateInvalid: invalidRisk,
-            })
-            if (rp.maxContracts > 0) {
-              st.obv30.pos = {
-                signalId: arm.signalId, entryTs: b.ts, entryPx: fillPx, slPx: arm.slPx,
-                initSd: sd, trailActive: false, peakH: b.high, contracts: rp.maxContracts, barsHeld: 0,
-                basisContract: barBasis,
+          actions.push({
+            engine: "obv30",
+            type: "RESTING_ORDER_CANCELLED_INVALID",
+            signalId: arm.signalId || null,
+            prevContracts: 0,
+            newContracts: 0,
+            reason: `既有 OBV30 預掛單缺少或無效欄位 (contracts=${String(arm.contracts)})，Fail-Closed 撤銷不進場`,
+          })
+        } else {
+          arm.barsWaited = (isValidFiniteNum(arm.barsWaited) ? Math.floor(Number(arm.barsWaited)) : 0) + 1
+          const armTrigPx = Number(arm.trigPx)
+          const armSlPx = Number(arm.slPx)
+          if (arm.barsWaited > DIV_DEFAULTS.obvBosExpiryBars || b.open <= armSlPx) {
+            st.obv30.armed = null
+          } else if (b.high >= armTrigPx) {
+            const fillPx = Math.max(b.open, armTrigPx)
+            const sd = fillPx - armSlPx
+            const minR = Math.max(DIV_DEFAULTS.minRiskAtrMult * aPrev, DIV_DEFAULTS.obvMinRiskPct * fillPx)
+            const maxR = DIV_DEFAULTS.maxRiskAtrMult * aPrev
+            if (!invalidRisk && Number.isFinite(aPrev) && aPrev > 0 && sd >= minR && sd <= maxR) {
+              const usedM = Math.ceil(safeCoreMgn) + calcLegMargin(st.rsi60.pos, fillPx) + calcLegMargin(st.rsi60.pending, fillPx)
+              const rp = computeDivergenceRiskPlan({
+                entryPrice: fillPx, stopDist: sd, pointValue, capitalNtd: cap,
+                riskPct: obvRiskPct, maxNotionalPct: obvNotionalCap, rtPts, marginRate,
+                staticMarginPerContractNtd, usedAccountMarginNtd: usedM, maxAccountMarginPct,
+                precommittedContracts: Math.floor(Number(arm.contracts)),
+                riskStateInvalid: invalidRisk,
+              })
+              if (rp.maxContracts > 0) {
+                st.obv30.pos = {
+                  signalId: arm.signalId, entryTs: b.ts, entryPx: fillPx, slPx: armSlPx,
+                  initSd: sd, trailActive: false, peakH: b.high, contracts: rp.maxContracts, barsHeld: 0,
+                  basisContract: barBasis,
+                }
+                actions.push({ engine: "obv30", type: "ENTRY", signalId: arm.signalId, ts: b.ts, entryPx: fillPx, contracts: rp.maxContracts })
               }
-              actions.push({ engine: "obv30", type: "ENTRY", signalId: arm.signalId, ts: b.ts, entryPx: fillPx, contracts: rp.maxContracts })
             }
+            st.obv30.armed = null
+          } else if (b.low <= armSlPx) {
+            st.obv30.armed = null
           }
-          st.obv30.armed = null
-        } else if (b.low <= arm.slPx) {
-          st.obv30.armed = null
         }
       }
 
@@ -1534,9 +1689,24 @@ export async function runDivergenceScan(opts = {}) {
   if (opts.maxAccountMarginPct !== undefined && (!isValidFiniteNum(opts.maxAccountMarginPct) || Number(opts.maxAccountMarginPct) <= 0)) {
     invalidReasons.push(`無效帳戶保證金上限 (${String(opts.maxAccountMarginPct)})`)
   }
-
-  const riskStateInvalid = invalidReasons.length > 0
-  const riskLockReason = riskStateInvalid ? `🔒 ${invalidReasons.join("；")}，鎖定 0 口` : null
+  if (opts.rsiRiskPct !== undefined && (!isValidFiniteNum(opts.rsiRiskPct) || Number(opts.rsiRiskPct) <= 0)) {
+    invalidReasons.push(`無效 RSI 單筆風險比例 (${String(opts.rsiRiskPct)})`)
+  }
+  if (opts.rsiNotionalCap !== undefined && (!isValidFiniteNum(opts.rsiNotionalCap) || Number(opts.rsiNotionalCap) <= 0)) {
+    invalidReasons.push(`無效 RSI 名目上限 (${String(opts.rsiNotionalCap)})`)
+  }
+  if (opts.obvRiskPct !== undefined && (!isValidFiniteNum(opts.obvRiskPct) || Number(opts.obvRiskPct) <= 0)) {
+    invalidReasons.push(`無效 OBV 單筆風險比例 (${String(opts.obvRiskPct)})`)
+  }
+  if (opts.obvNotionalCap !== undefined && (!isValidFiniteNum(opts.obvNotionalCap) || Number(opts.obvNotionalCap) <= 0)) {
+    invalidReasons.push(`無效 OBV 名目上限 (${String(opts.obvNotionalCap)})`)
+  }
+  if (opts.maxContractsCap !== undefined && (!isValidFiniteNum(opts.maxContractsCap) || Number(opts.maxContractsCap) <= 0)) {
+    invalidReasons.push(`無效最大口數上限 (${String(opts.maxContractsCap)})`)
+  }
+  if (opts.marginRate !== undefined && (!isValidFiniteNum(opts.marginRate) || Number(opts.marginRate) <= 0)) {
+    invalidReasons.push(`無效保證金比例 (${String(opts.marginRate)})`)
+  }
 
   const envCap = Number(globalThis.process?.env?.ACCOUNT_CAPITAL_NTD)
   const capitalNtd = isValidFiniteNum(opts.capitalNtd) && Number(opts.capitalNtd) > 0
@@ -1582,6 +1752,15 @@ export async function runDivergenceScan(opts = {}) {
         nowMs,
       })
 
+  // B4: STRICT FAIL-CLOSED validation on liveQuote.lastPrice (NEVER silently fall back to bar close!)
+  const rawLiveLastPx = loaded?.liveQuote?.lastPrice
+  if (!isValidFiniteNum(rawLiveLastPx) || Number(rawLiveLastPx) <= 0) {
+    invalidReasons.push(`無效即時報價 lastPrice (${String(rawLiveLastPx)})`)
+  }
+
+  const riskStateInvalid = invalidReasons.length > 0
+  const riskLockReason = riskStateInvalid ? `🔒 ${invalidReasons.join("；")}，鎖定 0 口` : null
+
   const { closed: closed60, forming: forming60 } = splitClosedBars(loaded.bars60m, 60, nowMs)
   const { closed: closed30, forming: forming30 } = splitClosedBars(loaded.bars30m, 30, nowMs)
 
@@ -1610,7 +1789,11 @@ export async function runDivergenceScan(opts = {}) {
     liveRefPrice: loaded.liveQuote?.lastPrice,
   })
 
-  const refPx = loaded.liveQuote?.lastPrice || closed30[closed30.length - 1]?.close || closed60[closed60.length - 1]?.close || 0
+  const refPx =
+    (isValidFiniteNum(rawLiveLastPx) && Number(rawLiveLastPx) > 0 && Number(rawLiveLastPx)) ||
+    closed30[closed30.length - 1]?.close ||
+    closed60[closed60.length - 1]?.close ||
+    0
   const calcPosMgn = (pos) => {
     if (!pos || !isValidFiniteNum(pos.contracts) || Number(pos.contracts) <= 0) return 0
     const dyn = Math.ceil(refPx * loaded.market.pointValue * 0.07 - 1e-9)
@@ -1629,7 +1812,7 @@ export async function runDivergenceScan(opts = {}) {
 
   const rsi60 = enginesCfg.rsi60
     ? evaluateRsi60mImmediate2R(closed60, {
-        livePrice: loaded.liveQuote.lastPrice,
+        livePrice: rawLiveLastPx,
         pointValue: loaded.market.pointValue,
         rtPts: loaded.market.rtPts,
         capitalNtd,
@@ -1643,7 +1826,7 @@ export async function runDivergenceScan(opts = {}) {
 
   const obv30 = enginesCfg.obv30
     ? evaluateObv30mNecklineBos(closed30, {
-        livePrice: loaded.liveQuote.lastPrice,
+        livePrice: rawLiveLastPx,
         pointValue: loaded.market.pointValue,
         rtPts: loaded.market.rtPts,
         capitalNtd,
@@ -1743,6 +1926,53 @@ export async function runDivergenceScan(opts = {}) {
     return syncedAction
   }
 
+  // B2: Cap evaluator display & totals to existing precommitted resting slot even when no new action fires!
+  const syncExistingRestingSlot = (engObj, stateSlot) => {
+    if (!engObj || !engObj.riskPlan) return
+    const liveMax = isValidFiniteNum(engObj.riskPlan.maxContracts)
+      ? Math.max(0, Math.floor(Number(engObj.riskPlan.maxContracts)))
+      : 0
+    const slotC =
+      stateSlot && typeof stateSlot === "object" && isValidFiniteNum(stateSlot.contracts)
+        ? Math.max(0, Math.floor(Number(stateSlot.contracts)))
+        : 0
+    const finalC = Math.max(0, Math.min(liveMax, slotC))
+    if (finalC <= 0) {
+      forceLockEngine(
+        engObj,
+        "RISK_LOCKED",
+        engObj.riskPlan.lockReason || "既有預鎖掛單口數無效或額度降為 0 口，鎖定 0 口"
+      )
+      if (stateSlot && typeof stateSlot === "object") {
+        stateSlot.contracts = 0
+      }
+      return
+    }
+    const rp = engObj.riskPlan
+    const estTotalMarginNtd = finalC * Number(rp.marginPerContractNtd || 0)
+    const estTotalNotionalNtd = finalC * Number(rp.notionalPerContractNtd || 0)
+    const estTotalRiskNtd = finalC * Number(rp.riskPerContractNtd || 0)
+    engObj.riskPlan = {
+      ...rp,
+      maxContracts: finalC,
+      riskLocked: false,
+      capBinding: finalC < liveMax ? "precommitted_resting_cap" : rp.capBinding,
+      estTotalMarginNtd,
+      estTotalMarginPct: capitalNtd > 0 ? Number(((estTotalMarginNtd / capitalNtd) * 100).toFixed(2)) : 0,
+      estTotalNotionalNtd,
+      estTotalNotionalPct: capitalNtd > 0 ? Number(((estTotalNotionalNtd / capitalNtd) * 100).toFixed(1)) : 0,
+      estTotalRiskNtd,
+    }
+    if (typeof engObj.verdictDetail === "string") {
+      engObj.verdictDetail = engObj.verdictDetail
+        .replace(/可下\s*\d+\s*口/g, `可下 ${finalC} 口`)
+        .replace(/口數\s*\d+\s*口/g, `口數 ${finalC} 口`)
+    }
+    if (stateSlot && typeof stateSlot === "object" && finalC < slotC) {
+      stateSlot.contracts = finalC
+    }
+  }
+
   if (rsi60) {
     if (riskStateInvalid) {
       forceLockEngine(rsi60, "RISK_LOCKED", riskLockReason)
@@ -1750,11 +1980,46 @@ export async function runDivergenceScan(opts = {}) {
     } else if (sm.state.rsi60.pos && (!rsiApprovedAction || rsiApprovedAction.type !== "ENTRY")) {
       forceLockEngine(rsi60, "HOLDING_POSITION", `RSI60 同腿已有持倉 (${sm.state.rsi60.pos.contracts} 口)，禁止重複做多`)
       rsiApprovedAction = null
+    } else if (
+      rsi60.verdict === "FILTERED_OUT" ||
+      rsi60.verdict === "LOCKED_ZERO_LOT" ||
+      (rsi60.verdict !== "RECENT_SETUP" && rsi60.tradePlan && !rsi60.tradePlan.validRisk)
+    ) {
+      // B1: Execution condition failed (live gap > maxRisk or price <= SL) ->
+      // preserve FILTERED_OUT/LOCKED_ZERO_LOT verdict, lock 0 lots, clear approved alert & pending order!
+      rsiApprovedAction = null
+      sm.state.rsi60.pending = null
+      if (rsi60.riskPlan && (!rsi60.riskPlan.riskLocked || Number(rsi60.riskPlan.maxContracts) > 0)) {
+        rsi60.riskPlan = {
+          ...rsi60.riskPlan,
+          maxContracts: 0,
+          riskLocked: true,
+          capBinding: rsi60.verdict === "FILTERED_OUT" ? "filtered_out" : "locked",
+          lockReason: rsi60.riskPlan.lockReason || rsi60.verdictDetail || "執行條件失效，鎖定 0 口",
+          estTotalMarginNtd: 0,
+          estTotalMarginPct: 0,
+          estTotalNotionalNtd: 0,
+          estTotalNotionalPct: 0,
+          estTotalRiskNtd: 0,
+        }
+      }
     } else if (rsi60.verdict === "LONG_SIGNAL" && !rsiApprovedAction) {
+      if (sm.state.rsi60.pending && rsi60.riskPlan) {
+        const liveMax = isValidFiniteNum(rsi60.riskPlan.maxContracts) ? Math.max(0, Math.floor(Number(rsi60.riskPlan.maxContracts))) : 0
+        const pendC = isValidFiniteNum(sm.state.rsi60.pending.contracts) ? Math.floor(Number(sm.state.rsi60.pending.contracts)) : 0
+        const capped = Math.min(liveMax, pendC)
+        if (capped <= 0) {
+          sm.state.rsi60.pending = null
+        } else if (capped < pendC) {
+          sm.state.rsi60.pending.contracts = capped
+        }
+      }
       forceLockEngine(
         rsi60,
         sm.state.rsi60.pending ? "PENDING_ENTRY" : "RISK_LOCKED",
-        rsi60.riskPlan?.lockReason || "狀態機未核准新增部位（已存在或額度不足），鎖定 0 口"
+        sm.state.rsi60.pending
+          ? `已有待進場掛單 (${sm.state.rsi60.pending.contracts} 口)，不重複推播`
+          : rsi60.riskPlan?.lockReason || "狀態機未核准新增部位（已存在或額度不足），鎖定 0 口"
       )
     } else if (rsiApprovedAction && rsi60.riskPlan) {
       rsiApprovedAction = reconcileApprovedWithLiveRisk(rsi60, rsiApprovedAction, sm.state.rsi60.pending)
@@ -1773,6 +2038,26 @@ export async function runDivergenceScan(opts = {}) {
       forceLockEngine(obv30, "HOLDING_POSITION", `OBV30 同腿已有持倉 (${sm.state.obv30.pos.contracts} 口)，禁止重複做多`)
       obvEntryApproved = null
       obvArmedApproved = null
+    } else if (obv30.verdict === "SAME_BAR_STOPPED" || obv30.verdict === "LOCKED_ZERO_LOT") {
+      obvEntryApproved = null
+      obvArmedApproved = null
+      if (obv30.verdict === "LOCKED_ZERO_LOT") {
+        sm.state.obv30.armed = null
+      }
+      if (obv30.riskPlan && (!obv30.riskPlan.riskLocked || Number(obv30.riskPlan.maxContracts) > 0)) {
+        obv30.riskPlan = {
+          ...obv30.riskPlan,
+          maxContracts: 0,
+          riskLocked: true,
+          capBinding: obv30.verdict === "SAME_BAR_STOPPED" ? "same_bar_stopped" : "locked",
+          lockReason: obv30.riskPlan.lockReason || obv30.verdictDetail || "風控鎖定 0 口",
+          estTotalMarginNtd: 0,
+          estTotalMarginPct: 0,
+          estTotalNotionalNtd: 0,
+          estTotalNotionalPct: 0,
+          estTotalRiskNtd: 0,
+        }
+      }
     } else if (obv30.verdict === "LONG_BOS_SIGNAL" && !obvEntryApproved) {
       forceLockEngine(obv30, "RISK_LOCKED", obv30.riskPlan?.lockReason || "狀態機未核准 OBV 新增進場，鎖定 0 口")
     } else if (obv30.verdict === "ARMED_BOS_WATCH" && !sm.state.obv30.armed) {
@@ -1783,6 +2068,11 @@ export async function runDivergenceScan(opts = {}) {
     } else if (obvArmedApproved && obv30.riskPlan) {
       obvArmedApproved = reconcileApprovedWithLiveRisk(obv30, obvArmedApproved, sm.state.obv30.armed)
       if (!obvArmedApproved && sm.state.obv30.armed && sm.state.obv30.armed.contracts <= 0) {
+        sm.state.obv30.armed = null
+      }
+    } else if (obv30.verdict === "ARMED_BOS_WATCH" && sm.state.obv30.armed && obv30.riskPlan) {
+      syncExistingRestingSlot(obv30, sm.state.obv30.armed)
+      if (sm.state.obv30.armed && sm.state.obv30.armed.contracts <= 0) {
         sm.state.obv30.armed = null
       }
     }
