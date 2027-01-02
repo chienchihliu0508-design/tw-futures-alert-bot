@@ -101,24 +101,33 @@ jobs:
             }
           '
 
-      - name: Deploy Cloudflare Worker (Slash Commands + 15m/13:15 Cron)
+      - name: Deploy Cloudflare Worker (Slash Commands /ma60 /g4h /div + Cron)
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           RAW_CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          ENABLE_SSF: ${{ vars.ENABLE_SSF || 'true' }}
-          ENABLE_MXF: ${{ vars.ENABLE_MXF || 'true' }}
+          ENABLE_SSF: ${{ vars.ENABLE_SSF || 'false' }}
+          ENABLE_MXF: ${{ vars.ENABLE_MXF || 'false' }}
           ENABLE_DIV: ${{ vars.ENABLE_DIV || 'true' }}
           SSF_MODE: ${{ vars.SSF_MODE || 'dynamic' }}
           SSF_PRESET: ${{ vars.SSF_PRESET || 'v4_freq' }}
           SSF_CUSTOM_TICKERS: ${{ vars.SSF_CUSTOM_TICKERS || '' }}
-          MXF_MARKET: ${{ vars.MXF_MARKET || 'mxf' }}
+          MXF_MARKET: ${{ vars.MXF_MARKET || 'tmf' }}
           MXF_PRESET: ${{ vars.MXF_PRESET || 'v4' }}
-          MXF_INCLUDE_NIGHT: ${{ vars.MXF_INCLUDE_NIGHT || 'true' }}
+          MXF_INCLUDE_NIGHT: ${{ vars.MXF_INCLUDE_NIGHT || 'false' }}
           DIV_MARKET: ${{ vars.DIV_MARKET || 'tmf' }}
           DIV_ENGINES: ${{ vars.DIV_ENGINES || 'rsi60,obv30' }}
           DIV_NOTIFY_WATCH: ${{ vars.DIV_NOTIFY_WATCH || 'true' }}
-          ACCOUNT_CAPITAL_NTD: ${{ vars.ACCOUNT_CAPITAL_NTD || '1400000' }}
-          NOTIFY_WATCH: ${{ vars.NOTIFY_WATCH || 'true' }}
+          ACCOUNT_CAPITAL_NTD: ${{ vars.ACCOUNT_CAPITAL_NTD || '1000000' }}
+          ACCOUNT_CAPITAL_TWD: ${{ vars.ACCOUNT_CAPITAL_TWD || '1000000' }}
+          MAX_LEVERAGE: ${{ vars.MAX_LEVERAGE || '2.0' }}
+          RISK_PCT_PER_TRADE: ${{ vars.RISK_PCT_PER_TRADE || '2.0' }}
+          MA60_ACTIVE_STOP: ${{ vars.MA60_ACTIVE_STOP || '' }}
+          PROP_ACCOUNT_USD: ${{ vars.PROP_ACCOUNT_USD || '100000' }}
+          PROP_RISK_PCT_2A: ${{ vars.PROP_RISK_PCT_2A || '0.5' }}
+          PROP_RISK_PCT_2B: ${{ vars.PROP_RISK_PCT_2B || '0.35' }}
+          MNQ_ACTIVE_STOP_2A: ${{ vars.MNQ_ACTIVE_STOP_2A || '' }}
+          MGC_ACTIVE_STOP_2A: ${{ vars.MGC_ACTIVE_STOP_2A || '' }}
+          NOTIFY_WATCH: ${{ vars.NOTIFY_WATCH || 'false' }}
           NOTIFY_CLOSE_SUMMARY: ${{ vars.NOTIFY_CLOSE_SUMMARY || 'true' }}
         run: |
           if [[ "$RAW_CF_ACCOUNT_ID" =~ ^[0-9a-fA-F]{32}$ ]]; then
@@ -140,6 +149,15 @@ jobs:
             --var "DIV_ENGINES:${DIV_ENGINES}" \
             --var "DIV_NOTIFY_WATCH:${DIV_NOTIFY_WATCH}" \
             --var "ACCOUNT_CAPITAL_NTD:${ACCOUNT_CAPITAL_NTD}" \
+            --var "ACCOUNT_CAPITAL_TWD:${ACCOUNT_CAPITAL_TWD}" \
+            --var "MAX_LEVERAGE:${MAX_LEVERAGE}" \
+            --var "RISK_PCT_PER_TRADE:${RISK_PCT_PER_TRADE}" \
+            --var "MA60_ACTIVE_STOP:${MA60_ACTIVE_STOP}" \
+            --var "PROP_ACCOUNT_USD:${PROP_ACCOUNT_USD}" \
+            --var "PROP_RISK_PCT_2A:${PROP_RISK_PCT_2A}" \
+            --var "PROP_RISK_PCT_2B:${PROP_RISK_PCT_2B}" \
+            --var "MNQ_ACTIVE_STOP_2A:${MNQ_ACTIVE_STOP_2A}" \
+            --var "MGC_ACTIVE_STOP_2A:${MGC_ACTIVE_STOP_2A}" \
             --var "NOTIFY_WATCH:${NOTIFY_WATCH}" \
             --var "NOTIFY_CLOSE_SUMMARY:${NOTIFY_CLOSE_SUMMARY}"
 
@@ -170,7 +188,7 @@ jobs:
             printf '%s' "$TELEGRAM_CHAT_ID" | npx -y wrangler@latest secret put TELEGRAM_CHAT_ID --config discord-bot/wrangler.toml
           fi
 
-      - name: Register /q, /ssf and /mxf Slash Commands in Discord
+      - name: Register /ma60, /g4h, /q, /ssf, /mxf and /div Slash Commands in Discord
         env:
           DISCORD_APPLICATION_ID: ${{ secrets.DISCORD_APPLICATION_ID }}
           DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
