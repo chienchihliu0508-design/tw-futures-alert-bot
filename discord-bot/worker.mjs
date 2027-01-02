@@ -168,9 +168,15 @@ async function fetchJsonWithTimeout(url, timeoutMs = 20000) {
 function readRiskOpts(env = {}) {
   const cap = Number(env?.ACCOUNT_CAPITAL_NTD)
   const rp = Number(env?.RISK_PER_TRADE_PCT)
+  const coreUsed = Number(env?.CORE_USED_MARGIN_NTD)
+  const staticMgn = Number(env?.STATIC_MARGIN_PER_CONTRACT_NTD)
+  const maxAcctPct = Number(env?.MAX_ACCOUNT_MARGIN_PCT)
   return {
     capitalNtd: Number.isFinite(cap) && cap > 0 ? cap : DEFAULT_CAPITAL_NTD,
     riskPct: Number.isFinite(rp) && rp > 0 ? rp : DEFAULT_RISK_PCT,
+    coreUsedMarginNtd: Number.isFinite(coreUsed) && coreUsed >= 0 ? coreUsed : 0,
+    staticMarginPerContractNtd: Number.isFinite(staticMgn) && staticMgn > 0 ? staticMgn : null,
+    maxAccountMarginPct: Number.isFinite(maxAcctPct) && maxAcctPct > 0 ? maxAcctPct : 0.35,
   }
 }
 
@@ -544,21 +550,239 @@ async function saveDivBarsState(env, market = "tmf", nextState) {
   }
 }
 
-export async function buildDivQueryResponse(market = "tmf", engines = "rsi60,obv30", env = {}) {
+function isValidNumStr(val) {
+  if (typeof val === "number") return Number.isFinite(val)
+  if (typeof val === "string") {
+    const s = val.trim()
+    if (s === "") return false
+    return Number.isFinite(Number(s))
+  }
+  return false
+}
+
+function parseTimestampMs(raw) {
+  if (raw === null || raw === undefined || typeof raw === "boolean") return NaN
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : NaN
+  if (typeof raw !== "string") return NaN
+  const s = raw.trim()
+  if (s === "") return NaN
+  const n = Number(s)
+  if (Number.isFinite(n) && n > 1e11) return n
+  const ms = Date.parse(s)
+  return Number.isFinite(ms) ? ms : NaN
+}
+
+export async function loadCoreRiskState(env = {}, nowMs = Date.now()) {
+  const base = readRiskOpts(env)
+  const maxAgeHoursRaw = env?.CORE_RISK_MAX_AGE_HOURS
+  const maxAgeHours = isValidNumStr(maxAgeHoursRaw) && Number(maxAgeHoursRaw) > 0 ? Number(maxAgeHoursRaw) : 36
+  const maxAgeMs = maxAgeHours * 3600 * 1000
+
+  const hasExplicitEnvCore = env?.CORE_USED_MARGIN_NTD !== undefined && env?.CORE_USED_MARGIN_NTD !== null && String(env.CORE_USED_MARGIN_NTD).trim() !== ""
+  const envCoreValid = hasExplicitEnvCore && isValidNumStr(env.CORE_USED_MARGIN_NTD) && Number(env.CORE_USED_MARGIN_NTD) >= 0
+
+  if (hasExplicitEnvCore && !envCoreValid) {
+    return {
+      ...base,
+      riskStateValid: false,
+      riskLockReason: `環境變數 CORE_USED_MARGIN_NTD 無效 (${String(env.CORE_USED_MARGIN_NTD)})，Fail-Closed 鎖定 0 口`,
+      riskStateSource: "env_invalid",
+    }
+  }
+
+  // When ALERT_STATE KV is bound, it is the authoritative live risk source:
+  // missing, corrupt, invalid, throwing, or stale (>36h) KV ALWAYS fails CLOSED (NEVER bypassed by untimestamped env!)
+  if (env?.ALERT_STATE) {
+    try {
+      const kvRisk = await env.ALERT_STATE.get("core_risk_state_v1", { type: "json" })
+      if (!kvRisk || typeof kvRisk !== "object" || Array.isArray(kvRisk)) {
+        return {
+          ...base,
+          riskStateValid: false,
+          riskLockReason: "KV core_risk_state_v1 缺失或格式錯誤，Fail-Closed 鎖定 0 口",
+          riskStateSource: "kv_missing_or_corrupt",
+        }
+      }
+
+      if (!isValidNumStr(kvRisk.coreUsedMarginNtd) || Number(kvRisk.coreUsedMarginNtd) < 0) {
+        return {
+          ...base,
+          riskStateValid: false,
+          riskLockReason: `KV coreUsedMarginNtd 無效 (${String(kvRisk.coreUsedMarginNtd)})，Fail-Closed 鎖定 0 口`,
+          riskStateSource: "kv_invalid_margin",
+        }
+      }
+
+      const rawTs = kvRisk.updatedAt ?? kvRisk.asofTs ?? kvRisk.ts ?? kvRisk.timestamp
+      const tsMs = parseTimestampMs(rawTs)
+      if (!Number.isFinite(tsMs) || nowMs - tsMs > maxAgeMs || tsMs - nowMs > 5 * 60 * 1000) {
+        return {
+          ...base,
+          riskStateValid: false,
+          riskLockReason: `KV core_risk_state_v1 已過期或缺少有效時間戳 (${String(rawTs ?? "none")})，Fail-Closed 鎖定 0 口`,
+          riskStateSource: "kv_stale",
+        }
+      }
+
+      base.coreUsedMarginNtd = Number(kvRisk.coreUsedMarginNtd)
+      if (kvRisk.staticMarginPerContractNtd !== undefined && kvRisk.staticMarginPerContractNtd !== null) {
+        if (!isValidNumStr(kvRisk.staticMarginPerContractNtd) || Number(kvRisk.staticMarginPerContractNtd) <= 0) {
+          return {
+            ...base,
+            riskStateValid: false,
+            riskLockReason: `KV staticMarginPerContractNtd 無效 (${String(kvRisk.staticMarginPerContractNtd)})，Fail-Closed 鎖定 0 口`,
+            riskStateSource: "kv_invalid_static_margin",
+          }
+        }
+        base.staticMarginPerContractNtd = Number(kvRisk.staticMarginPerContractNtd)
+      }
+      if (kvRisk.maxAccountMarginPct !== undefined && kvRisk.maxAccountMarginPct !== null) {
+        if (!isValidNumStr(kvRisk.maxAccountMarginPct) || Number(kvRisk.maxAccountMarginPct) <= 0) {
+          return {
+            ...base,
+            riskStateValid: false,
+            riskLockReason: `KV maxAccountMarginPct 無效 (${String(kvRisk.maxAccountMarginPct)})，Fail-Closed 鎖定 0 口`,
+            riskStateSource: "kv_invalid_max_pct",
+          }
+        }
+        base.maxAccountMarginPct = Number(kvRisk.maxAccountMarginPct)
+      }
+      if (kvRisk.capitalNtd !== undefined && kvRisk.capitalNtd !== null) {
+        if (!isValidNumStr(kvRisk.capitalNtd) || Number(kvRisk.capitalNtd) <= 0) {
+          return {
+            ...base,
+            riskStateValid: false,
+            riskLockReason: `KV capitalNtd 無效 (${String(kvRisk.capitalNtd)})，Fail-Closed 鎖定 0 口`,
+            riskStateSource: "kv_invalid_capital",
+          }
+        }
+        base.capitalNtd = Number(kvRisk.capitalNtd)
+      }
+      return { ...base, riskStateValid: true, riskLockReason: null, riskStateSource: "kv" }
+    } catch (err) {
+      return {
+        ...base,
+        riskStateValid: false,
+        riskLockReason: `KV core_risk_state_v1 讀取失敗 (${err?.message || err})，Fail-Closed 鎖定 0 口`,
+        riskStateSource: "kv_error",
+      }
+    }
+  }
+
+  // No KV bound: require BOTH valid CORE_USED_MARGIN_NTD AND fresh CORE_USED_MARGIN_UPDATED_AT timestamp!
+  if (envCoreValid) {
+    const envTsMs = parseTimestampMs(env?.CORE_USED_MARGIN_UPDATED_AT)
+    if (!Number.isFinite(envTsMs) || nowMs - envTsMs > maxAgeMs || envTsMs - nowMs > 5 * 60 * 1000) {
+      return {
+        ...base,
+        riskStateValid: false,
+        riskLockReason: "未綁定 KV 且環境變數缺少新鮮 CORE_USED_MARGIN_UPDATED_AT 時間戳，Fail-Closed 鎖定 0 口",
+        riskStateSource: "env_missing_or_stale_ts",
+      }
+    }
+    return { ...base, riskStateValid: true, riskLockReason: null, riskStateSource: "env_timestamped" }
+  }
+  return {
+    ...base,
+    riskStateValid: false,
+    riskLockReason: "未綁定 ALERT_STATE KV 且未設定具時效之 CORE_USED_MARGIN_NTD，Fail-Closed 鎖定 0 口",
+    riskStateSource: "no_source",
+  }
+}
+
+export async function buildDivQueryResponse(market = "tmf", engines = "rsi60,obv30", env = {}, { nowMs = Date.now(), preloadedBars = null } = {}) {
   const mkt = ["tmf", "mxf", "txf"].includes(String(market || "").toLowerCase())
     ? String(market).toLowerCase()
     : "tmf"
-  const { capitalNtd } = readRiskOpts(env)
+  const risk = await loadCoreRiskState(env, nowMs)
   const storedState = await loadDivBarsState(env, mkt)
   const divData = await runDivergenceScan({
     market: mkt,
     engines: engines || String(env?.DIV_ENGINES || "rsi60,obv30"),
-    capitalNtd,
+    capitalNtd: risk.capitalNtd,
+    coreUsedMarginNtd: risk.coreUsedMarginNtd,
+    staticMarginPerContractNtd: risk.staticMarginPerContractNtd,
+    maxAccountMarginPct: risk.maxAccountMarginPct,
+    riskStateInvalid: !risk.riskStateValid,
+    riskLockReason: risk.riskLockReason,
     storedState,
+    preloadedBars,
+    nowMs,
   })
   await saveDivBarsState(env, mkt, divData.nextStoredState)
   const payload = buildDivSummaryPayload(divData)
-  return { embeds: payload.discordEmbeds }
+  return { embeds: payload.discordEmbeds, divData }
+}
+
+/**
+ * Pure cron dispatch gate for divergence alerts:
+ * NEVER dispatches a new LONG/BOS/WATCH alert unless `riskStateValid === true`
+ * AND the persistent state machine + live risk plan BOTH approve `contracts > 0`.
+ */
+export function decideDivCronAlerts(divData, { mktKey = "TMF", session = "day", allowLockedAlerts = false, divNotifyWatch = false } = {}) {
+  const dispatches = []
+  const notes = []
+  if (!divData || !divData.riskControls?.riskStateValid) {
+    notes.push(`DIV 風控狀態無效或過期，Fail-Closed 禁止新增曝險推播 (${mktKey})`)
+    return { dispatches, notes }
+  }
+  const rsi = divData.engines?.rsi60
+  const obv = divData.engines?.obv30
+  const app = divData.approvedAlerts || {}
+
+  const rsiSafeC = Math.min(Number(app.rsi60?.contracts || 0), Number(rsi?.riskPlan?.maxContracts || 0))
+  if (app.rsi60 && rsiSafeC > 0 && rsi?.verdict === "LONG_SIGNAL") {
+    if (!allowLockedAlerts && rsi.riskPlan?.riskLocked) {
+      notes.push(`DIV RSI60 風控鎖定 0 口略過 (${mktKey})`)
+    } else {
+      dispatches.push({
+        kind: "signal",
+        engine: "rsi60",
+        contracts: rsiSafeC,
+        sigKey: `DIV|${mktKey}|RSI60|${app.rsi60.signalId || rsi.signalEvent?.confirmBar?.label || rsi.latestBar?.label}|LONG_SIGNAL`,
+        title:
+          session === "night"
+            ? "🚨 【夜盤 60m RSI 底背離做多】Immediate 2R（微台子倉）"
+            : "🚨 【日盤 60m RSI 底背離做多】Immediate 2R（微台子倉）",
+        sentNote: `DIV 推播 60m RSI 底背離做多 (${mktKey}, ${rsiSafeC}口)`,
+      })
+    }
+  } else if (rsi?.verdict === "HOLDING_POSITION" || rsi?.verdict === "RISK_LOCKED") {
+    notes.push(`DIV RSI60 ${rsi.verdict} 略過推播 (${mktKey})`)
+  }
+
+  const obvEntrySafeC = Math.min(Number(app.obv30Entry?.contracts || 0), Number(obv?.riskPlan?.maxContracts || 0))
+  const obvArmedSafeC = Math.min(Number(app.obv30Armed?.contracts || 0), Number(obv?.riskPlan?.maxContracts || 0))
+  if (app.obv30Entry && obvEntrySafeC > 0 && obv?.verdict === "LONG_BOS_SIGNAL") {
+    if (!allowLockedAlerts && obv.riskPlan?.riskLocked) {
+      notes.push(`DIV OBV30 風控鎖定 0 口略過 (${mktKey})`)
+    } else {
+      dispatches.push({
+        kind: "signal",
+        engine: "obv30",
+        contracts: obvEntrySafeC,
+        sigKey: `DIV|${mktKey}|OBV30|${app.obv30Entry.signalId || obv.latestBar?.label}|LONG_BOS_SIGNAL`,
+        title:
+          session === "night"
+            ? "🚨 【夜盤 30m OBV 頸線突破做多】Neckline BOS（微台子倉）"
+            : "🚨 【日盤 30m OBV 頸線突破做多】Neckline BOS（微台子倉）",
+        sentNote: `DIV 推播 30m OBV 頸線突破做多 (${mktKey}, ${obvEntrySafeC}口)`,
+      })
+    }
+  } else if (app.obv30Armed && obvArmedSafeC > 0 && obv?.verdict === "ARMED_BOS_WATCH" && divNotifyWatch) {
+    dispatches.push({
+      kind: "watch",
+      engine: "obv30",
+      contracts: obvArmedSafeC,
+      sigKey: `DIV|${mktKey}|OBV30|${app.obv30Armed.signalId || obv.signalEvent?.confirmBar?.label}|ARMED_BOS_WATCH`,
+      title: "ARMED_BOS_WATCH",
+      sentNote: `DIV 推播 30m OBV 頸線蓄勢 (${mktKey}, 預留 ${obvArmedSafeC}口)`,
+    })
+  } else if (obv?.verdict === "HOLDING_POSITION" || obv?.verdict === "RISK_LOCKED") {
+    notes.push(`DIV OBV30 ${obv.verdict} 略過推播 (${mktKey})`)
+  }
+
+  return { dispatches, notes }
 }
 
 async function loadDedup(env) {
@@ -807,12 +1031,17 @@ export async function runScheduledScan(env, nowMs = Date.now()) {
   // C. Causal Divergence Scan (60m RSI Immediate_2R + 30m OBV Neckline_BOS)
   if (cfg.enableDiv && mxfSess.active) {
     try {
-      const { capitalNtd } = readRiskOpts(env)
+      const risk = await loadCoreRiskState(env, nowMs)
       const storedState = await loadDivBarsState(env, cfg.divMarket)
       const divData = await runDivergenceScan({
         market: cfg.divMarket,
         engines: cfg.divEngines,
-        capitalNtd,
+        capitalNtd: risk.capitalNtd,
+        coreUsedMarginNtd: risk.coreUsedMarginNtd,
+        staticMarginPerContractNtd: risk.staticMarginPerContractNtd,
+        maxAccountMarginPct: risk.maxAccountMarginPct,
+        riskStateInvalid: !risk.riskStateValid,
+        riskLockReason: risk.riskLockReason,
         storedState,
         nowMs,
       })
@@ -821,65 +1050,30 @@ export async function runScheduledScan(env, nowMs = Date.now()) {
       const mktKey = cfg.divMarket.toUpperCase()
       const rsi = divData.engines?.rsi60
       const obv = divData.engines?.obv30
+      const plan = decideDivCronAlerts(divData, {
+        mktKey,
+        session: mxfSess.session,
+        allowLockedAlerts: cfg.allowLockedAlerts,
+        divNotifyWatch: cfg.divNotifyWatch,
+      })
+      for (const note of plan.notes) notes.push(note)
 
-      if (rsi?.verdict === "LONG_SIGNAL") {
-        if (!cfg.allowLockedAlerts && rsi.riskPlan?.riskLocked) {
-          notes.push(`DIV RSI60 風控鎖定 0 口略過 (${mktKey})`)
-        } else {
-          const sigKey = `DIV|${mktKey}|RSI60|${rsi.signalEvent?.confirmBar?.label || rsi.latestBar?.label}|LONG_SIGNAL`
-          if (!sentKeys[sigKey]) {
-            const payload = buildDivSignalPayload(
-              divData,
-              "rsi60",
-              mxfSess.session === "night"
-                ? "🚨 【夜盤 60m RSI 底背離做多】Immediate 2R（微台子倉）"
-                : "🚨 【日盤 60m RSI 底背離做多】Immediate 2R（微台子倉）"
-            )
-            const res = await dispatchAlerts(creds, payload, "微台指背離量化掃描機器人")
-            if (res.anySuccess) {
-              sentCount += 1
-              sentKeys[sigKey] = nowIso
-              notes.push(`DIV 推播 60m RSI 底背離做多 (${mktKey})`)
-            }
-          }
-        }
-      }
-
-      if (obv?.verdict === "LONG_BOS_SIGNAL") {
-        if (!cfg.allowLockedAlerts && obv.riskPlan?.riskLocked) {
-          notes.push(`DIV OBV30 風控鎖定 0 口略過 (${mktKey})`)
-        } else {
-          const sigKey = `DIV|${mktKey}|OBV30|${obv.latestBar?.label}|LONG_BOS_SIGNAL`
-          if (!sentKeys[sigKey]) {
-            const payload = buildDivSignalPayload(
-              divData,
-              "obv30",
-              mxfSess.session === "night"
-                ? "🚨 【夜盤 30m OBV 頸線突破做多】Neckline BOS（微台子倉）"
-                : "🚨 【日盤 30m OBV 頸線突破做多】Neckline BOS（微台子倉）"
-            )
-            const res = await dispatchAlerts(creds, payload, "微台指背離量化掃描機器人")
-            if (res.anySuccess) {
-              sentCount += 1
-              sentKeys[sigKey] = nowIso
-              notes.push(`DIV 推播 30m OBV 頸線突破做多 (${mktKey})`)
-            }
-          }
-        }
-      } else if (obv?.verdict === "ARMED_BOS_WATCH" && cfg.divNotifyWatch) {
-        const watchKey = `DIV|${mktKey}|OBV30|${obv.signalEvent?.confirmBar?.label}|ARMED_BOS_WATCH`
-        if (!sentKeys[watchKey]) {
-          const payload = buildDivWatchPayload(divData)
+      for (const item of plan.dispatches) {
+        if (!sentKeys[item.sigKey]) {
+          const payload =
+            item.kind === "watch"
+              ? buildDivWatchPayload(divData)
+              : buildDivSignalPayload(divData, item.engine, item.title)
           const res = await dispatchAlerts(creds, payload, "微台指背離量化掃描機器人")
           if (res.anySuccess) {
             sentCount += 1
-            sentKeys[watchKey] = nowIso
-            notes.push(`DIV 推播 30m OBV 頸線蓄勢 (${mktKey})`)
+            sentKeys[item.sigKey] = nowIso
+            notes.push(item.sentNote)
           }
         }
       }
 
-      notes.push(`DIV (${mktKey}/${mxfSess.session}) RSI=${rsi?.verdict || "OFF"} OBV=${obv?.verdict || "OFF"}`)
+      notes.push(`DIV (${mktKey}/${mxfSess.session}) RSI=${rsi?.verdict || "OFF"} OBV=${obv?.verdict || "OFF"} riskValid=${divData.riskControls?.riskStateValid}`)
     } catch (err) {
       notes.push(`DIV 錯誤: ${err?.message || err}`)
     }

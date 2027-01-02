@@ -214,29 +214,78 @@ export function computeMXFRiskPlan({
   }
 }
 
-export function computeDivergenceRiskPlan({
-  entryPrice,
-  stopDist,
-  pointValue = 10,
-  capitalNtd = DEFAULT_CAPITAL_NTD,
-  riskPct = 0.0075,
-  maxNotionalPct = 0.4,
-  marginRate = 0.07,
-  maxMarginPct = 0.35,
-  rtPts = null,
-} = {}) {
-  const safePv = Number.isFinite(Number(pointValue)) && Number(pointValue) > 0 ? Number(pointValue) : 10
-  const cap = Number.isFinite(Number(capitalNtd)) && Number(capitalNtd) > 0 ? Number(capitalNtd) : DEFAULT_CAPITAL_NTD
-  const rp = Number.isFinite(Number(riskPct)) && Number(riskPct) > 0 ? Number(riskPct) : 0.0075
-  const notCapPct = Number.isFinite(Number(maxNotionalPct)) && Number(maxNotionalPct) > 0 ? Number(maxNotionalPct) : 0.4
-  const mRate = Number.isFinite(Number(marginRate)) && Number(marginRate) > 0 ? Number(marginRate) : 0.07
-  const mCapPct = Number.isFinite(Number(maxMarginPct)) && Number(maxMarginPct) > 0 ? Number(maxMarginPct) : 0.35
+function isFiniteNumInput(v) {
+  if (typeof v === "number") return Number.isFinite(v)
+  if (typeof v === "string") {
+    const s = v.trim()
+    if (s === "") return false
+    return Number.isFinite(Number(s))
+  }
+  return false
+}
 
-  const safePx = Number.isFinite(Number(entryPrice)) && Number(entryPrice) > 0 ? Number(entryPrice) : 0
-  const safeSd = Number.isFinite(Number(stopDist)) && Number(stopDist) > 0 ? Number(stopDist) : 0
+export function computeDivergenceRiskPlan(opts = {}) {
+  const safeOpts = opts && typeof opts === "object" ? opts : {}
+  const {
+    entryPrice,
+    stopDist,
+    pointValue = 10,
+    capitalNtd = DEFAULT_CAPITAL_NTD,
+    riskPct = 0.0075,
+    maxNotionalPct = 0.4,
+    marginRate = 0.07,
+    maxMarginPct = 0.35,
+    rtPts = null,
+    maxContractsCap = 5,
+    staticMarginPerContractNtd = null,
+    usedAccountMarginNtd = 0,
+    maxAccountMarginPct = 0.35,
+    riskStateInvalid = false,
+  } = safeOpts
+
+  const hasPrecommitted =
+    Object.prototype.hasOwnProperty.call(safeOpts, "precommittedContracts") &&
+    safeOpts.precommittedContracts !== undefined
+  const precommittedContracts = safeOpts.precommittedContracts
+
+  const hasUsedMgn =
+    Object.prototype.hasOwnProperty.call(safeOpts, "usedAccountMarginNtd") &&
+    safeOpts.usedAccountMarginNtd !== undefined
+
+  const invalidInput =
+    Boolean(riskStateInvalid) ||
+    !isFiniteNumInput(pointValue) || Number(pointValue) <= 0 ||
+    !isFiniteNumInput(capitalNtd) || Number(capitalNtd) <= 0 ||
+    !isFiniteNumInput(riskPct) || Number(riskPct) <= 0 ||
+    !isFiniteNumInput(maxNotionalPct) || Number(maxNotionalPct) <= 0 ||
+    !isFiniteNumInput(marginRate) || Number(marginRate) <= 0 ||
+    !isFiniteNumInput(maxMarginPct) || Number(maxMarginPct) <= 0 ||
+    !isFiniteNumInput(maxAccountMarginPct) || Number(maxAccountMarginPct) <= 0 ||
+    !isFiniteNumInput(entryPrice) || Number(entryPrice) <= 0 ||
+    !isFiniteNumInput(stopDist) || Number(stopDist) <= 0 ||
+    !isFiniteNumInput(maxContractsCap) || Number(maxContractsCap) <= 0 ||
+    (rtPts !== null && rtPts !== undefined && (!isFiniteNumInput(rtPts) || Number(rtPts) < 0)) ||
+    (hasUsedMgn && (!isFiniteNumInput(usedAccountMarginNtd) || Number(usedAccountMarginNtd) < 0)) ||
+    (staticMarginPerContractNtd !== null && staticMarginPerContractNtd !== undefined && (!isFiniteNumInput(staticMarginPerContractNtd) || Number(staticMarginPerContractNtd) <= 0)) ||
+    (hasPrecommitted && (!isFiniteNumInput(precommittedContracts) || Number(precommittedContracts) < 0))
+
+  const safePv = isFiniteNumInput(pointValue) && Number(pointValue) > 0 ? Number(pointValue) : 10
+  const cap = isFiniteNumInput(capitalNtd) && Number(capitalNtd) > 0 ? Number(capitalNtd) : DEFAULT_CAPITAL_NTD
+  const rp = isFiniteNumInput(riskPct) && Number(riskPct) > 0 ? Number(riskPct) : 0.0075
+  const notCapPct = isFiniteNumInput(maxNotionalPct) && Number(maxNotionalPct) > 0 ? Number(maxNotionalPct) : 0.4
+  const mRate = isFiniteNumInput(marginRate) && Number(marginRate) > 0 ? Number(marginRate) : 0.07
+  const mCapPct = isFiniteNumInput(maxMarginPct) && Number(maxMarginPct) > 0 ? Number(maxMarginPct) : 0.35
+  const acctMCapPct = isFiniteNumInput(maxAccountMarginPct) && Number(maxAccountMarginPct) > 0 ? Number(maxAccountMarginPct) : mCapPct
+  const usedMgn = isFiniteNumInput(usedAccountMarginNtd) && Number(usedAccountMarginNtd) > 0 ? Number(usedAccountMarginNtd) : 0
+  const HARD_MAX_CONTRACTS_CAP = 5
+  const reqCap = isFiniteNumInput(maxContractsCap) && Number(maxContractsCap) > 0 ? Math.floor(Number(maxContractsCap)) : 0
+  const hardCap = Math.min(HARD_MAX_CONTRACTS_CAP, reqCap)
+
+  const safePx = isFiniteNumInput(entryPrice) && Number(entryPrice) > 0 ? Number(entryPrice) : 0
+  const safeSd = isFiniteNumInput(stopDist) && Number(stopDist) > 0 ? Number(stopDist) : 0
   // Align with tw-tide-research CONTRACT_SPECS["TX"] (TMF: 9.2 pts RT, MXF: 4.5 pts RT, TXF: 3.0 pts RT)
   const effRtPts =
-    rtPts != null && Number.isFinite(Number(rtPts)) && Number(rtPts) >= 0
+    rtPts != null && isFiniteNumInput(rtPts) && Number(rtPts) >= 0
       ? Number(rtPts)
       : safePv <= 10
         ? 9.2
@@ -244,22 +293,55 @@ export function computeDivergenceRiskPlan({
           ? 4.5
           : 3.0
 
-  const riskBudgetNtd = Math.round(cap * rp)
-  const rawStopRiskNtd = Math.round(safeSd * safePv)
-  const totalFrictionNtd = Math.round(effRtPts * safePv)
-  const riskPerContractNtd = Math.round(rawStopRiskNtd + totalFrictionNtd)
-  const notionalPerContractNtd = Math.round(safePx * safePv)
-  const marginPerContractNtd = Math.round(notionalPerContractNtd * mRate)
+  // Conservative fixed-precision integer arithmetic (matches Python v4/v5 identically!):
+  // Budgets round DOWN (floor), risk/cost/notional/margin per contract round UP (ceil).
+  const riskBudgetNtd = Math.floor(cap * rp + 1e-9)
+  const rawStopRiskNtd = Math.ceil(safeSd * safePv - 1e-9)
+  const totalFrictionNtd = Math.ceil(effRtPts * safePv - 1e-9)
+  const riskPerContractNtd = Math.ceil((safeSd + effRtPts) * safePv - 1e-9)
+  const notionalPerContractNtd = Math.ceil(safePx * safePv - 1e-9)
+  const dynMarginPerContractNtd = Math.ceil(safePx * safePv * mRate - 1e-9)
+  const marginPerContractNtd =
+    staticMarginPerContractNtd != null && isFiniteNumInput(staticMarginPerContractNtd) && Number(staticMarginPerContractNtd) > 0
+      ? Math.max(dynMarginPerContractNtd, Math.ceil(Number(staticMarginPerContractNtd)))
+      : dynMarginPerContractNtd
 
   const contractsByRisk = riskPerContractNtd > 0 ? Math.floor(riskBudgetNtd / riskPerContractNtd) : 0
-  const contractsByNotional = notionalPerContractNtd > 0 ? Math.floor((cap * notCapPct) / notionalPerContractNtd) : 0
-  const contractsByMargin = marginPerContractNtd > 0 ? Math.floor((cap * mCapPct) / marginPerContractNtd) : 0
+  const contractsByNotional = notionalPerContractNtd > 0 ? Math.floor(Math.floor(cap * notCapPct + 1e-9) / notionalPerContractNtd) : 0
+  const maxSingleMarginNtd = Math.floor(cap * mCapPct + 1e-9)
+  let contractsByMargin = marginPerContractNtd > 0 ? Math.floor(maxSingleMarginNtd / marginPerContractNtd) : 0
+  // Strict < 35% boundary: hitting exact ceiling (used + new >= max) is disallowed!
+  while (contractsByMargin > 0 && contractsByMargin * marginPerContractNtd >= maxSingleMarginNtd) {
+    contractsByMargin -= 1
+  }
+  const maxAcctMarginNtd = Math.floor(cap * acctMCapPct + 1e-9)
+  const usedCeil = Math.ceil(usedMgn)
+  const remainingAccountMarginNtd = Math.max(0, maxAcctMarginNtd - usedCeil)
+  let contractsByAccountMargin = marginPerContractNtd > 0 && usedCeil < maxAcctMarginNtd
+    ? Math.floor(remainingAccountMarginNtd / marginPerContractNtd)
+    : 0
+  while (contractsByAccountMargin > 0 && usedCeil + contractsByAccountMargin * marginPerContractNtd >= maxAcctMarginNtd) {
+    contractsByAccountMargin -= 1
+  }
 
-  const maxContracts = Math.max(0, Math.min(contractsByRisk, contractsByNotional, contractsByMargin))
+  let rawMax = invalidInput
+    ? 0
+    : Math.max(0, Math.min(contractsByRisk, contractsByNotional, contractsByMargin, contractsByAccountMargin, hardCap))
+  // Execution-time gap defense: if precommittedContracts is supplied, ONLY allow reducing (never increasing!)
+  if (!invalidInput && hasPrecommitted) {
+    rawMax = Math.max(0, Math.min(rawMax, Math.floor(Number(precommittedContracts))))
+  }
+  const maxContracts = rawMax
   const riskLocked = maxContracts <= 0
   let capBinding = "risk"
-  if (riskLocked) {
+  if (invalidInput) {
+    capBinding = "invalid_input_fail_closed"
+  } else if (riskLocked) {
     capBinding = "locked"
+  } else if (maxContracts === hardCap && hardCap < Math.min(contractsByRisk, contractsByNotional, contractsByMargin)) {
+    capBinding = "hard_cap_5"
+  } else if (maxContracts === contractsByAccountMargin && contractsByAccountMargin < contractsByRisk) {
+    capBinding = "account_margin_3sleeve"
   } else if (maxContracts === contractsByNotional && contractsByNotional < contractsByRisk) {
     capBinding = "notional"
   } else if (maxContracts === contractsByMargin && contractsByMargin < contractsByRisk) {
@@ -268,10 +350,12 @@ export function computeDivergenceRiskPlan({
 
   let lockReason = null
   if (riskLocked) {
-    if (contractsByRisk <= 0) {
+    if (contractsByAccountMargin <= 0 && usedMgn > 0) {
+      lockReason = `三倉合併保證金已用 NT$${Math.ceil(usedMgn).toLocaleString()}，剩餘額度 NT$${remainingAccountMarginNtd.toLocaleString()} 不足單口保證金 NT$${marginPerContractNtd.toLocaleString()}，鎖定 0 口`
+    } else if (contractsByRisk <= 0) {
       lockReason = `單口含費稅滑價風險 NT$${riskPerContractNtd.toLocaleString()} 超過單筆預算 NT$${riskBudgetNtd.toLocaleString()}，鎖定 0 口`
     } else if (contractsByNotional <= 0) {
-      lockReason = `單口名目 NT$${notionalPerContractNtd.toLocaleString()} 超過單引擎名目上限 ${Math.round(notCapPct * 100)}% (NT$${Math.round(cap * notCapPct).toLocaleString()})，鎖定 0 口`
+      lockReason = `單口名目 NT$${notionalPerContractNtd.toLocaleString()} 超過單引擎名目上限 ${Math.round(notCapPct * 100)}% (NT$${Math.floor(cap * notCapPct).toLocaleString()})，鎖定 0 口`
     } else {
       lockReason = `保證金上限鎖定 0 口`
     }
@@ -283,11 +367,15 @@ export function computeDivergenceRiskPlan({
 
   return {
     pointValue: safePv,
-    capitalNtd: Math.round(cap),
+    capitalNtd: Math.floor(cap),
     riskPct: rp,
     maxNotionalPct: notCapPct,
     marginRate: mRate,
     maxMarginPct: mCapPct,
+    maxAccountMarginPct: acctMCapPct,
+    usedAccountMarginNtd: Math.ceil(usedMgn),
+    remainingAccountMarginNtd,
+    maxContractsCap: hardCap,
     rtPts: effRtPts,
     riskBudgetNtd,
     rawStopRiskNtd,
@@ -298,6 +386,7 @@ export function computeDivergenceRiskPlan({
     contractsByRisk,
     contractsByNotional,
     contractsByMargin,
+    contractsByAccountMargin,
     maxContracts,
     capBinding,
     estTotalMarginNtd,
